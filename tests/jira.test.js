@@ -1098,10 +1098,10 @@ JR.apply(plan, client, null).then(function (result) {
       s9.meta.jira.lastSync = '2026-12-01T00:00:00Z';
       s9.meta.jira.syncedHash = JR.fingerprint(s9);
       RM.itemTypes(s9).forEach(function (t) { if (t.key === 'feature') t.jira = 'Bug'; });
-      var doc = s9, puts = [], writes = [], searches = 0;
+      var doc = s9, puts = [], writes = [], searches = 0, commits = [], quiets = [];
       globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return RM.clone(doc); },
-        commit: function (label, fn) { var s = RM.clone(doc); fn(s); doc = s; },
-        commitQuiet: function (label, fn) { var s = RM.clone(doc); fn(s); doc = s; return true; } }, toast: function () {} };
+        commit: function (label, fn) { commits.push(label); var s = RM.clone(doc); fn(s); doc = s; },
+        commitQuiet: function (label, fn) { quiets.push(label); var s = RM.clone(doc); fn(s); doc = s; return true; } }, toast: function () {} };
       JR.fetchImpl = function (url, opts) {
         var path = url.replace('https://x.atlassian.net', '');
         function reply(status, body) { return Promise.resolve({ ok: status < 300, status: status, text: function () { return Promise.resolve(body == null ? '' : JSON.stringify(body)); } }); }
@@ -1133,6 +1133,12 @@ JR.apply(plan, client, null).then(function (result) {
         eq(JR.status(elsewhere).label, 'Issue type changes waiting — sync to apply', 'a fresh status on the same document still says type changes wait');
         eq(JR.typesWaiting(elsewhere, JR.cfgOf(elsewhere, {})), 1, 'typesWaiting counts the one held issue');
         eq(elsewhere.meta.jira.retypesHeld, ['HW-10'], '…recorded in the document as the plan held it');
+        eq(commits, [], '…through no undoable commit, so Ctrl-Z after the mapping edit undoes the edit (Round 3)');
+        ok(quiets.indexOf('jira sync') !== -1, '…but the quiet one');
+        // the mapping edit undone (the held list rides across undo): nothing waits
+        var undone = JSON.parse(JSON.stringify(doc));
+        RM.itemTypes(undone).forEach(function (t) { if (t.key === 'feature') t.jira = 'Story'; });
+        eq(JR.typesWaiting(undone, JR.cfgOf(undone, {})), 0, 'mapping edit undone: the kept held list counts nothing (the type matches the record)');
         // a field change alongside: that is sent, the type still waits
         RM.itemById(doc, 'b').feature = 'Beta 9';
         return JR.autoTick();
@@ -1165,7 +1171,40 @@ JR.apply(plan, client, null).then(function (result) {
         JR.saveWsFilter('local', ['Data']);
         JR.renderStatus(rb, doc);
         ok(/^[^·]+ \(Data only\) · /.test(rb.title), 'filtered: the tooltip names the workstreams: ' + rb.title);
+        // a filtered automatic run with nothing else to do: the held list is
+        // written quietly too (Round 3)
+        RM.itemTypes(doc).forEach(function (t) { if (t.key === 'feature') t.jira = 'Task'; });
+        doc.meta.jira.auto = true;
+        commits = [];
+        puts = [];
+        ok(!!JR.autoDue(doc), 'filtered: due');
+        return JR.autoTick();
+      }).then(function () {
+        eq(puts, [], 'filtered: the automatic run sends nothing');
+        eq(doc.meta.jira.retypesHeld, ['HW-10'], 'filtered: the held retype is recorded');
+        eq(commits, [], '…through no undoable commit');
+        eq(JR.autoDue(doc), null, '…and the filtered scope is marked synced');
         JR.saveWsFilter('local', null);
+        // a manual run whose retype fails keeps the key waiting (Round 3)
+        doc.meta.jira.auto = false;
+        delete doc.meta.jira.retypesHeld;
+        var base = JR.fetchImpl;
+        JR.fetchImpl = function (url, opts) {
+          var refuse = (opts.method === 'PUT' && /issuetype/.test(opts.body || '')) || /bulk\/issues\/move/.test(url);
+          if (refuse) return Promise.resolve({ ok: false, status: 400, text: function () { return Promise.resolve(JSON.stringify({ errorMessages: ['Not allowed'] })); } });
+          return base(url, opts);
+        };
+        var mcfg = JR.cfgFor(doc), fcl = JR.client(JR.credsFor(doc));
+        return JR.discover(fcl, doc, mcfg).then(function (info) {
+          var plan = JR.plan(doc, mcfg, info);
+          eq(plan.retypes.map(function (r) { return r.key; }), ['HW-10'], 'setup: the manual plan retypes HW-10');
+          return JR.runSync(plan, fcl, info, { cfg: mcfg });
+        });
+      }).then(function (res) {
+        ok(res && res.errors.some(function (e) { return /HW-10 .*could not change type/.test(e); }), 'the retype failed: ' + JSON.stringify(res && res.errors));
+        eq(doc.meta.jira.retypesHeld, ['HW-10'], 'a failed retype stays in the held list');
+        eq(JR.typesWaiting(JSON.parse(JSON.stringify(doc)), JR.cfgOf(doc, {})), 1, '…so it still counts as waiting');
+        eq(JR.status(doc).label, 'Last sync had 1 problem', '…the status names the failure first');
         JR.fetchImpl = null;
         delete globalThis.HeadwayApp;
       });

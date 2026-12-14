@@ -783,6 +783,13 @@
       next.meta.jira = next.meta.jira || {};
       next.meta.jira.sent = RM.clone(j.sent);
     }
+    // the type changes an automatic run held back (or a manual one could not
+    // make) describe Jira too: undo past a manual sync must not bring back
+    // what it applied
+    if (j && j.retypesHeld) {
+      next.meta.jira = next.meta.jira || {};
+      next.meta.jira.retypesHeld = RM.clone(j.retypesHeld);
+    } else if (next.meta.jira) delete next.meta.jira.retypesHeld;
     return next;
   }
   // text being typed where render() would replace it: a focused text-like

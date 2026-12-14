@@ -136,7 +136,10 @@ their original type forever.
   stays planned. The status button then reads "Issue type changes waiting — sync
   to apply". That is exactly the retypes the last run held back, kept in the
   document (`meta.jira.retypesHeld: [KEY]`, each run rewriting its own scope's part;
-  a manual run clears it), so every machine sees it. When Jira already has the
+  a manual run keeps only the retypes that failed), so every machine sees it.
+  An automatic run writes it quietly (no undo step), and it rides across undo
+  like the last-sent records; a key whose mapped type is back to the one last
+  sent (the mapping edit undone) no longer counts as waiting. When Jira already has the
   type the mapping asks for (changed by hand), nothing is sent and the record
   catches up to Jira's type. A mapped type the project lacks resolves to a
   fallback, with a note, and is not a waiting change. A manual sync (the dialog, or the AI tool after its preview) applies them.

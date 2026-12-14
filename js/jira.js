@@ -756,22 +756,34 @@
   // last run's plan held back, kept in the document (meta.jira.retypesHeld:
   // [KEY]) so every machine sees them, after a restart too. Every run
   // rewrites its own scope's part: an automatic one with what it held, a
-  // manual one with nothing.
-  JR.noteHeldRetypes = function (s, plan, cfg) {
+  // manual one with the retypes that failed (result: JR.apply's).
+  JR.noteHeldRetypes = function (s, plan, cfg, result) {
     s.meta.jira = s.meta.jira || {};
-    var scope = JR.keysOf(s, cfg), held = (plan && plan.heldRetypes) || [];
+    var scope = JR.keysOf(s, cfg);
+    var held = ((plan && plan.heldRetypes) || []).concat((result && result.retypeFailed) || []);
     var next = ((s.meta.jira.retypesHeld) || []).filter(function (k) { return scope.indexOf(k) === -1; })
       .concat(held).filter(function (k, i, a) { return a.indexOf(k) === i; }).sort();
     var was = JSON.stringify(s.meta.jira.retypesHeld || []);
     if (next.length) s.meta.jira.retypesHeld = next; else delete s.meta.jira.retypesHeld;
     return JSON.stringify(next) !== was;
   };
-  // how many of them are linked and in scope now
+  // how many of them are linked and in scope now. The list rides across
+  // undo (it describes Jira), so a key whose mapped type is back to the one
+  // last sent (the mapping edit undone) no longer counts.
   JR.typesWaiting = function (state, cfg) {
     var held = (state.meta && state.meta.jira && state.meta.jira.retypesHeld) || [];
     if (!held.length) return 0;
-    var scope = JR.keysOf(state, cfg);
-    return held.filter(function (k) { return scope.indexOf(k) !== -1; }).length;
+    var scope = JR.keysOf(state, cfg), sent = state.meta.jira.sent || {}, objOf = {};
+    state.items.forEach(function (it) {
+      if (it.jiraKey) objOf[it.jiraKey] = [it, 'feature'];
+      (it.stories || []).forEach(function (st) { if (st.jiraKey) objOf[st.jiraKey] = [st, 'story']; });
+    });
+    return held.filter(function (k) {
+      if (scope.indexOf(k) === -1) return false;
+      var rec = sent[k], o = objOf[k];
+      if (!rec || !rec.type || !o) return true;
+      return lc(RM.jiraTypeName(state, RM.typeOf(state, o[0], o[1]).key)) !== lc(rec.type);
+    }).length;
   };
   // the keys a plan wants to look at in Jira (milestones and items outside
   // the chosen workstreams excluded)
@@ -1222,7 +1234,7 @@
   }
   JR.apply = function (plan, client, onProgress) {
     var result = { epicKeys: {}, itemKeys: {}, storyKeys: {}, created: 0, updated: 0, retyped: 0, linked: 0, storyLinked: 0, transitioned: 0,
-      sprintsCreated: 0, sprintAssigned: 0, backlogged: 0, sprintIds: {}, errors: [], droppedFields: [], sent: {} };
+      sprintsCreated: 0, sprintAssigned: 0, backlogged: 0, sprintIds: {}, errors: [], droppedFields: [], sent: {}, retypeFailed: [] };
     var progress = onProgress || function () {};
     var dropped = {};
     // what went through, per key, for the last-sent records
@@ -1287,6 +1299,7 @@
             }
             return move.then(function () { result.retyped += 1; retypedOk.push(r); }, function (err) {
               retypeFailed[r.key] = true;
+              result.retypeFailed.push(r.key);
               result.errors.push(r.key + ' ' + r.title + ': could not change type ' + r.from + ' → ' + r.to + ': ' + errText(err));
             });
           });
@@ -1799,7 +1812,7 @@
         s.meta.jira.lastSync = new Date().toISOString();
         s.meta.jira.lastErrors = result.errors.length;
         s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
-        JR.noteHeldRetypes(s, plan, cfg);
+        JR.noteHeldRetypes(s, plan, cfg, result);
         recordSynced(s, cfg);
       });
       if (!opts.quiet || result.errors.length) {
@@ -1875,13 +1888,24 @@
       if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.catchUp && !c.done) {
         // nothing Jira needs — remember this shape so the tick stays quiet
         JR.job = null;
-        // the held retypes (or none) are recorded either way
-        var heldChanged = JR.noteHeldRetypes(RM.clone(state), plan, cfg);
-        if (cfg.workstreams) {
-          JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams), state);
-          if (heldChanged) A.ai.commit('jira sync', function (s) { JR.noteHeldRetypes(s, plan, cfg); });
-        } else A.ai.commit('jira sync', function (s) { JR.noteHeldRetypes(s, plan, cfg); recordSynced(s, cfg); });
-        storeStatuses(remoteStatuses(info.remote), state.meta.title);
+        // the held retypes (or none), the synced mark and the statuses go in
+        // one quiet write: no undo step (Ctrl-Z after a mapping edit undoes
+        // the edit), held while text is typed or a drag runs (one slot, so
+        // one write). The mark is this tick's fingerprint, never the
+        // document's at write time: later edits stay due.
+        var fresh = remoteStatuses(info.remote);
+        var probe = RM.clone(state);
+        var heldChanged = JR.noteHeldRetypes(probe, plan, cfg);
+        var statusChanged = JR.writeStatuses(probe, fresh);
+        if (cfg.workstreams) JR.markSynced(cfg, fp, state);
+        var same = A.ai.hasDoc() && A.ai.state().meta.title === state.meta.title;
+        if (same && (heldChanged || statusChanged || !cfg.workstreams)) {
+          A.ai.commitQuiet('jira sync', function (s) {
+            JR.noteHeldRetypes(s, plan, cfg);
+            if (!cfg.workstreams) { s.meta.jira = s.meta.jira || {}; s.meta.jira.syncedHash = fp; }
+            JR.writeStatuses(s, fresh);
+          });
+        }
         JR.refreshStatus();
         return true;
       }

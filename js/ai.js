@@ -825,7 +825,7 @@
           s.meta.jira.lastSync = new Date().toISOString();
           s.meta.jira.lastErrors = result.errors.length;
           if (JR.lastCountsOf) s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
-          if (JR.noteHeldRetypes) JR.noteHeldRetypes(s, plan, cfg);
+          if (JR.noteHeldRetypes) JR.noteHeldRetypes(s, plan, cfg, result);
           JR.recordSynced(s, cfg);
         });
         var keys = {};

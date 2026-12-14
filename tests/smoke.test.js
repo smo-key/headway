@@ -7098,6 +7098,22 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   ok(window.RM.itemById(state(), jIt.id).jiraKey === 'HW-501' && state().jiraStatus.status['HW-502'].n === 'Done',
     '⌘⇧Z brings the keys back, statuses intact');
   ok(state().meta.jira.sent && state().meta.jira.sent['HW-501'], '…and the last-sent records too');
+  // the held type changes (meta.jira.retypesHeld) describe Jira too: undo
+  // past a manual sync that applied them must not bring them back…
+  A.ai.commit('probe held types', (s) => { s.meta.jira.retypesHeld = ['HW-501']; });
+  A.ai.commit('jira sync', (s) => { delete s.meta.jira.retypesHeld; window.RM.itemById(s, jIt.id).feature += ' (synced)'; });
+  zKey();
+  ok(!/\(synced\)/.test(window.RM.itemById(state(), jIt.id).feature), '⌘Z undoes the manual sync commit');
+  ok(!state().meta.jira.retypesHeld, '…without bringing back the type changes it applied (retypesHeld)');
+  zKey(true);
+  ok(!state().meta.jira.retypesHeld, '⌘⇧Z: still none');
+  // …and a list written quietly after an edit survives undoing the edit
+  A.ai.commit('probe edit', (s) => { window.RM.itemById(s, jIt.id).feature += ' (edit)'; });
+  A.ai.commitQuiet('jira sync', (s) => { s.meta.jira.retypesHeld = ['HW-501']; });
+  zKey();
+  ok(!/\(edit\)/.test(window.RM.itemById(state(), jIt.id).feature) && JSON.stringify(state().meta.jira.retypesHeld) === '["HW-501"]',
+    '⌘Z undoes the edit and keeps the quietly written retypesHeld');
+  A.ai.commitQuiet('probe cleanup', (s) => { delete s.meta.jira.retypesHeld; });
 
   // with a project set, Scoping shows the column
   A.ai.commit('probe jira project', (s) => { s.meta.jira.project = 'HW'; });
