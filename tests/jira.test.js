@@ -555,12 +555,16 @@ JR.apply(plan, client, null).then(function (result) {
   // 82ac68d6:201 adds each item's and story's type (3 × "feature"+sep,
   // "story"+sep: +30) and the type mapping line
   // "\nepic=Epic,feature=Story,story=Sub-task,task=Task" (+49).
+  // And once more with field mapping (fm1): 0ab8876c:285 is that string plus
+  // "\nfm1", one line per item (num, AC, custom values, story sizes), the
+  // scope columns, the size scales, the field map and the refused fields —
+  // every document resyncs once so text moves to its matched Jira field.
   var v113 = RM.normalizeState({ meta: { title: 'T', timelineStart: '2026-07-27', numWeeks: 20 }, phases: [{ id: 'p1', name: 'P' }],
     items: [{ id: 'a', num: 1, phaseId: 'p1', feature: 'Alpha', jiraKey: 'HW-1', startDay: 0, durDays: 5 },
       { id: 'b', num: 2, phaseId: 'p1', feature: 'Beta', jiraKey: 'HW-2', deps: [1], stories: [{ id: 's1', num: 3, title: 'one', jiraKey: 'HW-3' }] },
       { id: 'c', num: 4, phaseId: 'p1', feature: 'Gamma', deps: [2, 1] }] });
   eq(v113.items[2].deps, ['b', 'a'], 'setup: the v1.0.13 deps migrated to ids');
-  eq(JR.fingerprint(v113), '82ac68d6:201', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 token, types and type mapping)');
+  eq(JR.fingerprint(v113), '0ab8876c:285', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 token, types, type mapping and the fm1 field-mapping lines)');
   eq(JR.status(state).kind, 'off', 'no credentials on this machine reads as off');
   JR.hasCreds = function () { return true; };
   eq(JR.status(state).kind, 'never', 'credentials + project but no sync yet');
@@ -739,7 +743,7 @@ JR.apply(plan, client, null).then(function (result) {
   } };
   var c1 = rtClient({});
   return JR.fetchRemote(fclient, ['HW-10']).then(function (remote) {
-    ok(/fields=summary,status,issuetype$/.test(fetched[0]), 'fetchRemote asks for the issue type');
+    ok(/fields=summary,status,issuetype,parent$/.test(fetched[0]), 'fetchRemote asks for the issue type');
     eq([remote['HW-10'].type, remote['HW-10'].typeId, remote['HW-10'].subtask], ['Task', '11', false], 'fetchRemote stores type, typeId, subtask');
     return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c1, null);
   }).then(function (res) {
@@ -1719,6 +1723,498 @@ JR.apply(plan, client, null).then(function (result) {
     eq(all.omitted.length + all.issues.length, 50, 'the left-out keys are listed');
     ok(/narrow the JQL|maxResults/.test(all.note), 'the note says to narrow the JQL or page smaller');
   });
+  });
+}).then(function () {
+  console.log('— stories parented to an Epic-level feature');
+  function epState(extra) {
+    var s = RM.normalizeState({
+      meta: { title: 'E', timelineStart: '2026-07-27', numWeeks: 20, weeksPerSprint: 2, sprintAnchor: '2026-07-27', sprintAnchorNum: 1,
+        itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Epic' },
+          { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Story' }, { key: 'subtask', label: 'Subtask', icon: 'corner-down-right', jira: 'Subtask' }],
+        hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story', 'subtask'] }] },
+        jira: { project: 'HW', pushStories: true, pushEpics: true, sprints: true } },
+      phases: [{ id: 'p1', name: 'P' }],
+      epicJira: { 'Known Epic': 'HW-1' },
+      items: [{ id: 'f', num: 1, phaseId: 'p1', feature: 'Feat', epic: 'New Epic', workstream: 'Data', startDay: 0, durDays: 10, type: 'feature',
+        stories: [{ id: 'x', num: 2, title: 'Child', type: 'story', startDay: 0, durDays: 5 },
+          { id: 'z', num: 3, title: 'Sub', type: 'subtask' }] },
+      { id: 'g', num: 4, phaseId: 'p1', feature: 'Other', epic: 'Known Epic', workstream: 'Data', jiraKey: 'HW-50', startDay: 0, durDays: 10, type: 'feature', stories: [] }]
+    });
+    if (extra) extra(s);
+    return s;
+  }
+  var epTypes = JR.resolveTypes([{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story', hierarchyLevel: 0 },
+    { id: '11', name: 'Task', hierarchyLevel: 0 }, { id: '12', name: 'Subtask', subtask: true, hierarchyLevel: -1 }], epState());
+  eq(epTypes.byKey.feature.hierarchyLevel, 1, 'resolveTypes keeps the hierarchy level');
+  var SPA = { id: 601, name: 'Sprint 1', state: 'active', startDate: '2026-07-27T00:00:00.000Z', endDate: '2026-08-09T23:59:00.000Z' };
+  function epInfo(remote) {
+    return { remote: remote || {}, types: epTypes, startField: null, accounts: {}, notes: [], board: { id: 9, name: 'B', sprints: [SPA] } };
+  }
+  function epClient(opts) {
+    opts = opts || {};
+    var c = { calls: [], next: 100 };
+    c.get = function (p) { c.calls.push(['GET', p]); if (/\/transitions$/.test(p)) return Promise.resolve({ transitions: [] }); return Promise.resolve({}); };
+    c.post = function (p, b) {
+      c.calls.push(['POST', p, b]);
+      if (p === '/rest/api/3/issue/bulk') return Promise.resolve({ issues: b.issueUpdates.map(function () { return { key: 'HW-' + (c.next++) }; }), errors: [] });
+      if (p === '/rest/agile/1.0/sprint') return Promise.resolve({ id: 777 });
+      return Promise.resolve({});
+    };
+    c.put = function (p, b) {
+      c.calls.push(['PUT', p, b]);
+      if (opts.rejectTypePut && b.fields && b.fields.issuetype) return Promise.reject(new Error('no'));
+      return Promise.resolve(null);
+    };
+    return c;
+  }
+  var es = epState(), ecfg = JR.cfgOf(es, {});
+  ecfg.sprints = true;
+  var ep = JR.plan(es, ecfg, epInfo());
+  eq(ep.epics.map(function (e) { return e.name; }), [], 'no Jira epic is created for a Headway epic whose features are Epics in Jira');
+  ok(!ep.features[0].fields.parent, 'an Epic-level feature carries no parent');
+  var epx = ep.stories.filter(function (s) { return s.id === 'x'; })[0];
+  ok(epx && epx.labels === undefined && epx.fields.labels.indexOf('feature-feat') === -1, 'no feature-… label on a story parented to its Epic-level feature');
+  ok(!ep.storyLinks.some(function (l) { return l.storyId === 'x'; }), 'no Relates link planned for it');
+  ok(!ep.notes.some(function (n) { return /beside their/.test(n); }), 'the “created beside” note does not appear for parented stories');
+  ok(ep.notes.some(function (n) { return /Features are Epics in Jira; their stories get the feature as their Parent/.test(n); }), 'the preview says stories get their feature as Parent');
+  ok(JR.featuresAreEpics(es, null) && JR.featuresAreEpics(es, epTypes), 'Setup hint: the feature type maps to an Epic');
+  ok(!JR.featuresAreEpics(state, null), '…not when it maps to a Story');
+  eq(ep.sprints.assign.map(function (a) { return a.ref.kind + ':' + a.ref.id; }), ['story:x'], 'Epic-level features are not placed in sprints; the story follows its own dates');
+  var gUpd = ep.updates.filter(function (u) { return u.key === 'HW-50'; })[0];
+  ok(!gUpd || !gUpd.fields.parent, 'a linked Epic-level feature under a known Headway epic gets no parent');
+  var ec = epClient();
+  return JR.apply(ep, ec, null).then(function (res) {
+    var bulks = ec.calls.filter(function (c) { return c[1] === '/rest/api/3/issue/bulk'; });
+    eq(bulks.length, 2, 'features then stories are created');
+    eq(bulks[0][2].issueUpdates[0].fields.summary, 'Feat', 'the feature first');
+    var child = bulks[1][2].issueUpdates.filter(function (u) { return u.fields.summary === 'Child'; })[0];
+    eq(child && child.fields.parent, { key: 'HW-100' }, 'the story is created with the feature created this run as its parent');
+    ok(!ec.calls.some(function (c) { return c[1] === '/rest/api/3/issueLink'; }), 'no Relates link posted');
+    var sent = res.sent[res.storyKeys.x];
+    ok(sent && sent.f.parent, 'the parent is in the story’s last-sent record');
+    // resync: Jira has what was sent
+    var s2 = RM.clone(es);
+    JR.applyToState(s2, ep, res, null);
+    var r2 = {};
+    r2[res.itemKeys.f] = { summary: 'Feat', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [] };
+    r2[res.storyKeys.x] = { summary: 'Child', type: 'Story', typeId: '10', parent: res.itemKeys.f, sprintKnown: true, sprints: [SPA] };
+    r2[res.storyKeys.z] = { summary: 'Sub', type: 'Subtask', typeId: '12', subtask: true, parent: res.itemKeys.f, sprintKnown: true, sprints: [] };
+    r2['HW-50'] = { summary: 'Other', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [] };
+    var p2 = JR.plan(s2, ecfg, epInfo(r2));
+    ok(!p2.updates.some(function (u) { return u.key === res.storyKeys.x && u.changed; }), 'resync with the parent in place: no update');
+    // a parent changed by hand in Jira after Headway sent it: Jira wins
+    var r2b = JSON.parse(JSON.stringify(r2)); r2b[res.storyKeys.x].parent = 'HW-999';
+    ok(!JR.plan(s2, ecfg, epInfo(r2b)).updates.some(function (u) { return u.key === res.storyKeys.x && u.changed; }), 'a hand-changed parent is not fought');
+    // story dragged to the other feature
+    var s3 = RM.clone(s2);
+    var st = s3.items[0].stories.splice(0, 1)[0];
+    s3.items[1].stories.push(st);
+    var p3 = JR.plan(s3, ecfg, epInfo(r2));
+    var mv = p3.updates.filter(function (u) { return u.key === res.storyKeys.x; })[0];
+    eq(mv && mv.fields.parent, { key: 'HW-50' }, 'a story moved to another feature is re-parented');
+    var c3 = epClient();
+    return JR.apply(p3, c3, null).then(function () {
+      var put = c3.calls.filter(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/' + res.storyKeys.x; })[0];
+      eq(put && put[2].fields.parent, { key: 'HW-50' }, '…with a parent PUT');
+    });
+  }).then(function () {
+    // an existing story synced flat before the switch (feature- label, no parent)
+    var s4 = epState(function (s) {
+      s.items[0].jiraKey = 'HW-5'; s.items[0].stories[0].jiraKey = 'HW-6';
+      s.meta.jira.sent = { 'HW-6': { owner: 'story:x', f: {}, labels: ['feature-feat', 'ws-data'], type: 'Story', sprint: 1 } };
+    });
+    var r4 = { 'HW-5': { summary: 'Feat', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [] },
+      'HW-6': { summary: 'Child', type: 'Story', typeId: '10', parent: null, sprintKnown: true, sprints: [SPA] },
+      'HW-50': { summary: 'Other', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [] } };
+    var p4 = JR.plan(s4, ecfg, epInfo(r4));
+    var u4 = p4.updates.filter(function (u) { return u.key === 'HW-6'; })[0];
+    eq(u4 && u4.fields.parent, { key: 'HW-5' }, 'a story synced flat before gets its feature as parent');
+    eq(u4 && u4.labelOps.remove, ['feature-feat'], '…and its feature-… label removed');
+    // Jira already has that parent (set by hand): the record catches up, nothing sent
+    r4['HW-6'].parent = 'HW-5';
+    var p4b = JR.plan(s4, ecfg, epInfo(r4));
+    var u4b = p4b.updates.filter(function (u) { return u.key === 'HW-6'; })[0];
+    ok(u4b && !u4b.fields.parent, 'a parent Jira already has is not sent again');
+    var c4 = epClient();
+    return JR.apply(p4b, c4, null).then(function (res4) {
+      ok(res4.sent['HW-6'] && res4.sent['HW-6'].f.parent === JR.hash(JSON.stringify({ key: 'HW-5' })), '…but recorded as in place');
+    });
+  }).then(function () {
+    // a linked Epic-level feature that had an epic parent sent before
+    var s5 = epState(function (s) {
+      s.meta.jira.sent = { 'HW-50': { owner: 'feature:g', f: { parent: JR.hash(JSON.stringify({ key: 'HW-1' })) }, labels: [], type: 'Epic', sprint: 1 } };
+    });
+    var p5 = JR.plan(s5, ecfg, epInfo({ 'HW-50': { summary: 'Other', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [SPA] } }));
+    var u5 = p5.updates.filter(function (u) { return u.key === 'HW-50'; })[0];
+    ok(!u5 || !u5.fields.parent, 'no parent is sent for an Epic-level feature, even with one recorded');
+    eq(p5.sprints.backlog, [], 'an Epic-level feature is not moved to the backlog either');
+    // a feature retyped to Epic in this run: its story's parent waits for the retype
+    var s6 = epState(function (s) { s.items[0].jiraKey = 'HW-5'; s.items[0].stories[0].jiraKey = 'HW-6'; s.items[0].stories[1].jiraKey = 'HW-7';
+      s.meta.jira.sent = { 'HW-5': { owner: 'feature:f', f: {}, labels: [], type: 'Story', sprint: null },
+        'HW-6': { owner: 'story:x', f: {}, labels: ['feature-feat', 'ws-data'], type: 'Story', sprint: null } }; });
+    var r6 = { 'HW-5': { summary: 'Feat', type: 'Story', typeId: '10', sprintKnown: true, sprints: [] },
+      'HW-6': { summary: 'Child', type: 'Story', typeId: '10', parent: null, sprintKnown: true, sprints: [] },
+      'HW-7': { summary: 'Sub', type: 'Subtask', typeId: '12', subtask: true, parent: 'HW-5', sprintKnown: true, sprints: [] },
+      'HW-50': { summary: 'Other', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [] } };
+    var p6 = JR.plan(s6, ecfg, epInfo(r6));
+    ok(p6.retypes.some(function (r) { return r.key === 'HW-5'; }), 'the feature retype to Epic is planned');
+    var bad = epClient({ rejectTypePut: true });
+    bad.post = (function (orig) { return function (p, b) { if (p === '/rest/api/3/bulk/issues/move') { bad.calls.push(['POST', p, b]); return Promise.reject(new Error('no move')); } return orig(p, b); }; })(bad.post);
+    return JR.apply(p6, bad, null).then(function (res6) {
+      var sp6 = bad.calls.filter(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-6'; })[0];
+      ok(sp6 && !sp6[2].fields.parent && !(sp6[2].update && sp6[2].update.labels.some(function (o) { return o.remove; })),
+        'retype failed: the story’s other fields go, without the parent or the feature-… label removal');
+      ok(res6.sent['HW-6'] && !res6.sent['HW-6'].f.parent && res6.sent['HW-6'].labels.indexOf('feature-feat') !== -1, '…and the record keeps neither, so the next sync tries again');
+      var good = epClient();
+      return JR.apply(JR.plan(s6, ecfg, epInfo(r6)), good, null).then(function () {
+        var idx = function (pred) { for (var i = 0; i < good.calls.length; i++) if (pred(good.calls[i])) return i; return -1; };
+        var ti = idx(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-5' && c[2].fields.issuetype; });
+        var si = idx(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-6'; });
+        ok(ti !== -1 && si > ti, 'retype succeeded: the story parent PUT follows it');
+        eq(si !== -1 && good.calls[si][2].fields.parent, { key: 'HW-5' }, '…carrying the parent');
+        eq(si !== -1 && good.calls[si][2].update, { labels: [{ remove: 'feature-feat' }] }, '…and the feature-… label removal');
+      });
+    });
+  }).then(function () {
+    // a story that was a Sub-task under the feature, now mapped to Story
+    var s7 = epState(function (s) { s.items[0].jiraKey = 'HW-5'; s.items[0].stories[0].jiraKey = 'HW-6';
+      s.meta.jira.sent = { 'HW-6': { owner: 'story:x', f: { parent: JR.hash(JSON.stringify({ key: 'HW-5' })) }, labels: ['feature-feat', 'ws-data'], type: 'Subtask', sprint: null } }; });
+    var r7 = { 'HW-5': { summary: 'Feat', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [] },
+      'HW-6': { summary: 'Child', type: 'Subtask', typeId: '12', subtask: true, parent: 'HW-5', sprintKnown: true, sprints: [] },
+      'HW-50': { summary: 'Other', type: 'Epic', typeId: '1', sprintKnown: true, sprints: [] } };
+    var p7 = JR.plan(s7, ecfg, epInfo(r7));
+    ok(p7.retypes.some(function (r) { return r.key === 'HW-6' && r.fromSubtask && !r.toSubtask; }), 'Sub-task → Story move planned');
+    var c7 = epClient();
+    c7.get = function (p) { c7.calls.push(['GET', p]); if (/bulk\/queue/.test(p)) return Promise.resolve({ status: 'COMPLETE' }); return Promise.resolve({ transitions: [] }); };
+    var post7 = c7.post;
+    c7.post = function (p, b) { if (p === '/rest/api/3/bulk/issues/move') { c7.calls.push(['POST', p, b]); return Promise.resolve({ taskId: 'T7' }); } return post7(p, b); };
+    return JR.apply(p7, c7, null).then(function () {
+      var put7 = c7.calls.filter(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-6'; })[0];
+      eq(put7 && put7[2].fields.parent, { key: 'HW-5' }, 'after the move the feature is set back as Parent');
+      eq(put7 && put7[2].update, { labels: [{ remove: 'feature-feat' }] }, '…and the feature-… label removed');
+      ok(!c7.calls.some(function (c) { return c[1] === '/rest/api/3/issueLink'; }), '…with no Relates link');
+    });
+  }).then(function () {
+    // fetchRemote reads the parent
+    var got = [];
+    var fc = { get: function (p) { got.push(p); return Promise.resolve({ fields: { summary: 'S', status: { name: 'To Do', statusCategory: { key: 'new' } },
+      issuetype: { id: '10', name: 'Story' }, parent: { key: 'HW-5' } } }); } };
+    return JR.fetchRemote(fc, ['HW-6']).then(function (rm) {
+      ok(/fields=summary,status,issuetype,parent$/.test(got[0]), 'fetchRemote asks for the parent');
+      eq(rm['HW-6'].parent, 'HW-5', 'fetchRemote stores the parent key');
+    });
+  });
+}).then(function () {
+  console.log('— field mapping');
+  function fmState(jira) {
+    return RM.normalizeState({
+      meta: { title: 'FM', timelineStart: '2026-07-27', numWeeks: 10, storySizeScheme: 'fibonacci',
+        itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Story' },
+          { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Task' }],
+        hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story'] }] },
+        scopeCols: [{ key: 'description' }, { key: 'ac', scope: 'story' }, { key: 'enables' }, { key: 'notes' }, { key: 'cRisk', label: 'Risk level' }, { key: 'cDue', label: 'Target date' }],
+        jira: Object.assign({ project: 'HW', pushStories: true, pushEpics: false }, jira || {}) },
+      phases: [{ id: 'p1', name: 'P' }],
+      items: [{ id: 'f1', num: 1, phaseId: 'p1', feature: 'Feat', description: '<p>Feature body</p>', enables: '<p>Enables text</p>', notes: '<p>Some notes</p>',
+        custom: { cRisk: 'High', cDue: '2026-09-01' },
+        stories: [{ id: 'st1', num: 10, title: 'Story', type: 'story', size: '5', description: '<p>Story body</p>', ac: '<ul><li>Given a user</li></ul>', custom: { cRisk: 'Medium' } }] }]
+    });
+  }
+  var FMF = JR.fieldCatalog([
+    { id: 'summary', name: 'Summary', custom: false, schema: { type: 'string', system: 'summary' } },
+    { id: 'customfield_1', name: 'Acceptance Criteria', custom: true, schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textarea' } },
+    { id: 'customfield_2', name: 'Notes', custom: true, schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textfield' } },
+    { id: 'customfield_3', name: 'Story Points', custom: true, schema: { type: 'number', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:float' } },
+    { id: 'customfield_4', name: 'Risk Level', custom: true, schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' } },
+    { id: 'customfield_5', name: 'Target date', custom: true, schema: { type: 'date', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:datepicker' } },
+    { id: 'customfield_6', name: 'Other text', custom: true, schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textarea' } },
+    { id: 'customfield_7', name: 'Weird', custom: true, schema: { type: 'any', custom: 'x.y:z' } }
+  ]);
+  eq(FMF.map(function (f) { return f.id; }).sort(), ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_4', 'customfield_5', 'customfield_6'], 'the catalog keeps custom fields Headway can fill');
+  var allOn = {};
+  ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_5', 'customfield_6'].forEach(function (id) { allOn[id] = {}; });
+  allOn.customfield_4 = { allowedValues: [{ value: 'Low', id: '1' }, { value: 'Medium', id: '2' }, { value: 'High', id: '3' }] };
+  function fmInfo(screens) {
+    return { remote: {}, types: { byKey: { epic: { name: 'Epic', id: '1', hierarchyLevel: 1 }, feature: { name: 'Story', id: '10' }, story: { name: 'Task', id: '11' } }, known: true, notes: [] },
+      startField: null, accounts: {}, board: null, notes: [], fields: FMF, screens: screens === undefined ? { 10: allOn, 11: allOn } : screens };
+  }
+  function descText(f) { return JR.adfToText(f.description); }
+  var fs0 = fmState(), fcfg = JR.cfgOf(fs0, {});
+  var fp1 = JR.plan(fs0, fcfg, fmInfo());
+  var sf1 = fp1.stories[0].fields, ff1 = fp1.features[0].fields;
+  eq(sf1.customfield_1, JR.adfDoc(JR.htmlToAdf('<ul><li>Given a user</li></ul>')), 'AC lands in the Acceptance Criteria (textarea) field as ADF');
+  ok(!/Acceptance criteria|Given a user/.test(descText(sf1)), '…and the story description no longer carries it');
+  ok(/Story body/.test(descText(sf1)), '…the description itself stays');
+  eq(sf1.customfield_3, 5, 'a numeric story size lands in Story Points');
+  eq(sf1.customfield_4, { value: 'Medium' }, 'a select field takes the matching allowed option');
+  eq(ff1.customfield_2, 'Some notes', 'a single-line text field takes plain text');
+  ok(!/Some notes/.test(descText(ff1)) && /Enables text/.test(descText(ff1)), 'mapped Notes leave the feature description; unmapped Enables stay as a section');
+  eq(ff1.customfield_4, { value: 'High' }, 'a custom scope column maps by its label (Risk level ↔ Risk Level)');
+  eq(ff1.customfield_5, '2026-09-01', 'a date column lands in a date field as ISO');
+  // long text into a single-line field is truncated
+  var fsL = fmState(); fsL.items[0].notes = '<p>' + new Array(300).join('x') + '</p>';
+  var lv = JR.plan(fsL, fcfg, fmInfo()).features[0].fields.customfield_2;
+  ok(lv.length === 255 && lv.slice(-1) === '…', 'text over 255 characters is cut with an ellipsis');
+  ok(/Notes/.test(descText(JR.plan(fsL, fcfg, fmInfo()).features[0].fields)), '…and a cut built-in section keeps its full text in the description');
+  eq([JR.fieldValue('date', '1'), JR.fieldValue('date', 'soon'), JR.fieldValue('date', '2026-09-01'), JR.fieldValue('date', 'Sep 1, 2026'), JR.fieldValue('date', '1 September 2026')],
+    [undefined, undefined, '2026-09-01', '2026-09-01', '2026-09-01'], 'dates: ISO or a month name with a year, nothing looser');
+  eq([JR.fieldValue('date', '2026-02-31'), JR.fieldValue('date', 'Feb 31, 2026')], [undefined, undefined], 'impossible dates are rejected');
+  eq(JR.mappedFieldIds(fs0, FMF).sort(), ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_4', 'customfield_5'], 'the Jira fields a sync reads back are the mapped candidates');
+  // no match in options -> stays in the description
+  var fsN = fmState(); fsN.items[0].custom.cRisk = 'Catastrophic';
+  var fN = JR.plan(fsN, fcfg, fmInfo()).features[0].fields;
+  ok(fN.customfield_4 === undefined && !/Risk level|Catastrophic/.test(descText(fN)), 'a custom column value with no matching option is not sent (as before mapping)');
+  var fsN2 = fmState({ fieldMap: { cRisk: 'desc' } }); fsN2.items[0].custom.cRisk = 'Catastrophic';
+  ok(/Risk level/.test(descText(JR.plan(fsN2, JR.cfgOf(fsN2, {}), fmInfo()).features[0].fields)), '…only an explicit Description section puts it in the description');
+  var fsN3 = fmState(); fsN3.items[0].notes = '<p>x</p>';
+  var noNotes = {}; Object.keys(allOn).forEach(function (k) { if (k !== 'customfield_2') noNotes[k] = allOn[k]; });
+  ok(/Notes/.test(descText(JR.plan(fsN3, fcfg, fmInfo({ 10: noNotes, 11: noNotes })).features[0].fields)), 'a built-in section with no usable field stays in the description (as before)');
+  // story built-in sections other than AC were never sent: same rule as custom columns
+  var fsSt = fmState(); fsSt.items[0].stories[0].custom.notes = '<p>story note</p>';
+  ok(!/story note/.test(descText(JR.plan(fsSt, fcfg, fmInfo({ 10: allOn, 11: noNotes })).stories[0].fields)), 'a story column never sent before stays unsent without a field');
+  // non-numeric into a number field
+  var fsS = fmState(); fsS.items[0].stories[0].size = '';
+  ok(!('customfield_3' in JR.plan(fsS, fcfg, fmInfo()).stories[0].fields), 'an empty size sends nothing on create');
+  // field not on the screen
+  var noAc = {}; Object.keys(allOn).forEach(function (k) { if (k !== 'customfield_1') noAc[k] = allOn[k]; });
+  var fpS = JR.plan(fs0, fcfg, fmInfo({ 10: allOn, 11: noAc }));
+  ok(fpS.stories[0].fields.customfield_1 === undefined && /Given a user/.test(descText(fpS.stories[0].fields)), 'a field off the issue type’s screen: the text stays in the description');
+  ok(fpS.notes.some(function (n) { return /Acceptance criteria isn.t on the Task screen in HW — kept in the description/.test(n); }), '…with a plan note');
+  // unknown screens: assume it is there
+  var fpU = JR.plan(fs0, fcfg, fmInfo(null));
+  eq(fpU.stories[0].fields.customfield_1 != null, true, 'unknown screens: the matched field is used');
+  // no catalog at all: everything in the description
+  var infoNoF = fmInfo(); delete infoNoF.fields;
+  var fpNF = JR.plan(fs0, fcfg, infoNoF);
+  ok(/Given a user/.test(descText(fpNF.stories[0].fields)) && /Some notes/.test(descText(fpNF.features[0].fields)) && !/Risk level/.test(descText(fpNF.features[0].fields)),
+    'without Jira’s field list, AC and notes are description sections; custom columns are not sent');
+  // size -> Story points only where createmeta shows the field on that type's screen
+  var fsP = fmState(); RM.setSizeScheme(fsP, 'points5', 'feature'); fsP.items[0].size = '3';
+  var noPts = {}; Object.keys(allOn).forEach(function (k) { if (k !== 'customfield_3') noPts[k] = allOn[k]; });
+  eq(JR.plan(fsP, JR.cfgOf(fsP, {}), fmInfo()).features[0].fields.customfield_3, 3, 'a numeric feature size goes to Story points when the feature type’s screen has it');
+  var pNo = JR.plan(fsP, JR.cfgOf(fsP, {}), fmInfo({ 10: noPts, 11: allOn }));
+  ok(!('customfield_3' in pNo.features[0].fields) && !pNo.notes.some(function (n) { return /Size/.test(n); }), '…not sent (and no note) when the screen lacks it, e.g. an Epic');
+  ok(!('customfield_3' in JR.plan(fsP, JR.cfgOf(fsP, {}), fmInfo(null)).features[0].fields), '…and not sent automatically when the screen could not be read');
+  // explicit choices
+  var fsD = fmState({ fieldMap: { ac: 'desc' } });
+  var sD = JR.plan(fsD, JR.cfgOf(fsD, {}), fmInfo()).stories[0].fields;
+  ok(sD.customfield_1 === undefined && /Acceptance criteria/.test(descText(sD)), 'fieldMap desc keeps AC in the description');
+  var fsE = fmState({ fieldMap: { ac: 'customfield_6' } });
+  var sE = JR.plan(fsE, JR.cfgOf(fsE, {}), fmInfo()).stories[0].fields;
+  ok(sE.customfield_6 && sE.customfield_1 === undefined, 'an explicit field id overrides the automatic match');
+  var fsX = fmState({ fieldMap: { ac: 'customfield_999' } });
+  var pX = JR.plan(fsX, JR.cfgOf(fsX, {}), fmInfo());
+  ok(/Given a user/.test(descText(pX.stories[0].fields)) && pX.notes.some(function (n) { return /customfield_999/.test(n); }), 'a chosen field Jira no longer has: description + note');
+  // records gate mapped fields like any other
+  var fsR = fmState(); fsR.items[0].jiraKey = 'HW-1'; fsR.items[0].stories[0].jiraKey = 'HW-2';
+  var emptyVals = { customfield_1: null, customfield_2: null, customfield_3: null, customfield_4: null, customfield_5: null, customfield_6: null };
+  function withRemote(inf, r) { inf.remote = r; return inf; }
+  var rEmpty = { 'HW-1': { summary: 'Feat', values: emptyVals }, 'HW-2': { summary: 'Story', values: emptyVals } };
+  var p0 = JR.plan(fsR, JR.cfgOf(fsR, {}), withRemote(fmInfo(), rEmpty));
+  var u2 = p0.updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  ok(u2 && u2.fields.customfield_1 && u2.fields.description, 'upgrade: a linked story whose Jira AC field is empty gets the field and its slimmer description once');
+  // upgrade with Jira values already there (review fix 1): records as a
+  // sync before field mapping left them (no catalog: everything in the description)
+  var fsU = fmState(); fsU.items[0].jiraKey = 'HW-1'; fsU.items[0].stories[0].jiraKey = 'HW-2';
+  var infoOld = fmInfo(); delete infoOld.fields;
+  var pOld = JR.plan(fsU, JR.cfgOf(fsU, {}), infoOld);
+  fsU.meta.jira.sent = {};
+  pOld.updates.forEach(function (u) { fsU.meta.jira.sent[u.key] = u.record; });
+  var rFull = { 'HW-1': { summary: 'Feat', values: { customfield_2: 'Jira notes', customfield_4: { value: 'Low' }, customfield_5: null } },
+    'HW-2': { summary: 'Story', values: { customfield_1: JR.adfDoc(JR.htmlToAdf('<p>Jira AC</p>')), customfield_3: 8, customfield_4: null } } };
+  var pF = JR.plan(fsU, JR.cfgOf(fsU, {}), withRemote(fmInfo(), rFull));
+  var uF2 = pF.updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  ok(uF2 && !('customfield_3' in uF2.fields) && !('customfield_1' in uF2.fields), 'upgrade: Story points and AC Jira already holds are not overwritten');
+  ok(uF2 && !('description' in uF2.fields), '…and the AC section stays in that issue’s description (no description re-send)');
+  ok(uF2 && uF2.fields.customfield_4 && uF2.fields.customfield_4.value === 'Medium', '…a field Jira has empty is filled');
+  ok(uF2 && uF2.caughtF && uF2.caughtF.customfield_3 && uF2.caughtF.customfield_1, '…the held fields are recorded as the baseline');
+  ok(pF.notes.some(function (n) { return /^1 issue already has Story Points in Jira — left as it is/.test(n); }), 'one note per held field');
+  var uF1 = pF.updates.filter(function (u) { return u.key === 'HW-1'; })[0];
+  ok(uF1 && !('customfield_2' in uF1.fields) && !('customfield_4' in uF1.fields) && uF1.fields.customfield_5 === '2026-09-01', 'feature: held Notes and Risk, empty date filled');
+  ok(uF1 && !('description' in uF1.fields), '…its Notes section stays in the description');
+  // unknown Jira values (not read): nothing is overwritten
+  var pU = JR.plan(fsU, JR.cfgOf(fsU, {}), withRemote(fmInfo(), { 'HW-1': { summary: 'Feat' }, 'HW-2': { summary: 'Story' } }));
+  ok(!pU.updates.some(function (u) { return Object.keys(u.fields).length; }), 'Jira values not read: nothing is sent');
+  // the record keeps the section in place on later syncs; a Headway edit sends both
+  var fsK = RM.clone(fsU);
+  var cK = { calls: [], get: function () { return Promise.resolve({ transitions: [] }); }, post: function () { return Promise.resolve({}); },
+    put: function (p, b) { cK.calls.push([p, b]); return Promise.resolve(null); } };
+  return JR.apply(pF, cK, null).then(function (rK) {
+    JR.applyToState(fsK, pF, rK, null);
+    // a refusal on one issue type leaves other types' updates alone (review fix 2)
+    var fs2 = RM.clone(fsR); fs2.items[0].stories[0].custom.notes = '<p>story notes</p>';
+    var p2t = JR.plan(fs2, JR.cfgOf(fs2, {}), withRemote(fmInfo(), rEmpty));
+    var c2t = { calls: [], get: function () { return Promise.resolve({ transitions: [] }); }, post: function () { return Promise.resolve({}); },
+      put: function (p, b) {
+        c2t.calls.push([p, b]);
+        if (/HW-1$/.test(p) && b.fields.customfield_2 !== undefined) { var e = new Error('x'); e.data = { errors: { customfield_2: 'Field cannot be set.' } }; return Promise.reject(e); }
+        return Promise.resolve(null);
+      } };
+    return JR.apply(p2t, c2t, null).then(function (r2t) {
+      var put2 = c2t.calls.filter(function (c) { return /HW-2$/.test(c[0]); })[0];
+      ok(put2 && put2[1].fields.customfield_2 === 'story notes', 'Notes refused on the Story-type feature still go to the Task-type story');
+      eq(r2t.refused, { customfield_2: ['Story'] }, '…and only Story is recorded as refusing it');
+    });
+  }).then(function () {
+    var fc2 = [];
+    return JR.fetchRemote({ get: function (p) { fc2.push(p); return Promise.resolve({ fields: { summary: 'S', customfield_1: 'x' } }); } }, ['HW-9'], null, null, ['customfield_1', 'customfield_3']).then(function (rm) {
+      ok(/fields=summary,status,issuetype,parent,customfield_1,customfield_3$/.test(fc2[0]), 'fetchRemote asks for the mapped fields');
+      eq(rm['HW-9'].values, { customfield_1: 'x', customfield_3: null }, '…and keeps their values (missing = empty)');
+    });
+  }).then(function () {
+    ok(fsK.meta.jira.sent['HW-2'].keep && fsK.meta.jira.sent['HW-2'].keep.indexOf('customfield_1') !== -1, 'the record remembers the section kept in the description');
+    var pK = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull));
+    ok(!pK.updates.some(function (u) { return u.changed; }), 'the next sync sends nothing');
+    fsK.items[0].stories[0].ac = '<p>New AC</p>';
+    var uK = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull)).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+    ok(uK && uK.fields.customfield_1 && uK.fields.description && /New AC/.test(JR.adfToText(uK.fields.description)), 'a Headway AC edit then goes to the field and the kept section');
+    ok(fsK.meta.jira.sent['HW-2'].held && fsK.meta.jira.sent['HW-2'].held.indexOf('customfield_1') !== -1, 'held fields are marked in the record');
+    fsK.items[0].stories[0].ac = '';
+    var uC = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull)).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+    ok(!uC || !('customfield_1' in uC.fields), 'clearing a field Headway never wrote sends no null (Jira’s value stays)');
+    fsK.items[0].stories[0].ac = '<p>Mine</p>';
+    var pM = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull));
+    return JR.apply(pM, cK, null).then(function (rM) {
+      JR.applyToState(fsK, pM, rM, null);
+      ok((fsK.meta.jira.sent['HW-2'].held || []).indexOf('customfield_1') === -1, 'once Headway writes the field it is no longer held');
+      fsK.items[0].stories[0].ac = '';
+      var uC2 = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull)).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+      ok(uC2 && uC2.fields.customfield_1 === null, '…and clearing it then clears Jira');
+    });
+  }).then(function () {
+  fsR.meta.jira.sent = { 'HW-2': u2.record, 'HW-1': p0.updates.filter(function (u) { return u.key === 'HW-1'; })[0].record };
+  var p1b = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo());
+  ok(!p1b.updates.some(function (u) { return u.changed; }), 'after that, nothing is sent until Headway changes');
+  fsR.items[0].stories[0].ac = '<p>Changed</p>';
+  var u2c = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo()).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  eq(Object.keys(u2c.fields), ['customfield_1'], 'an AC edit sends only the AC field');
+  fsR.items[0].stories[0].ac = '';
+  var u2d = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo()).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  ok(u2d && u2d.fields.customfield_1 === null, 'clearing AC that was sent clears the Jira field');
+  // a field Headway never had is not cleared on upgrade
+  var fsZ = fmState(); fsZ.items[0].stories[0].jiraKey = 'HW-3'; fsZ.items[0].stories[0].size = '';
+  var uZ = JR.plan(fsZ, JR.cfgOf(fsZ, {}), fmInfo()).updates.filter(function (u) { return u.key === 'HW-3'; })[0];
+  ok(uZ && !('customfield_3' in uZ.fields), 'an empty Headway value never clears a Jira value it did not send');
+  // fingerprint follows the map
+  var fpA = JR.fingerprint(fs0), fsM = fmState({ fieldMap: { ac: 'desc' } });
+  ok(JR.fingerprint(fsM) !== fpA, 'changing the field map changes the fingerprint');
+  var fsC = fmState(); fsC.items[0].custom.cRisk = 'Low';
+  ok(JR.fingerprint(fsC) !== fpA, 'a custom column value is part of the fingerprint');
+  // refused at write: the text goes back into the description at once, and the refusal is remembered
+  var fsW = fmState();
+  var pW = JR.plan(fsW, JR.cfgOf(fsW, {}), fmInfo());
+  var cw = { calls: [], next: 1 };
+  cw.get = function () { return Promise.resolve({ transitions: [] }); };
+  cw.put = function () { return Promise.resolve(null); };
+  cw.post = function (p, b) {
+    cw.calls.push([p, b]);
+    if (p !== '/rest/api/3/issue/bulk') return Promise.resolve({});
+    var errs = [], iss = [];
+    b.issueUpdates.forEach(function (u, i) {
+      if (u.fields.customfield_1) errs.push({ failedElementNumber: i, elementErrors: { errors: { customfield_1: 'Field \'customfield_1\' cannot be set. It is not on the appropriate screen, or unknown.' } } });
+      else iss.push({ key: 'HW-' + (cw.next++) });
+    });
+    return Promise.resolve({ issues: iss, errors: errs });
+  };
+  return JR.apply(pW, cw, null).then(function (rw) {
+    var storyPost = cw.calls.filter(function (c) { return c[0] === '/rest/api/3/issue/bulk' && c[1].issueUpdates[0].fields.summary === 'Story'; });
+    var last = storyPost[storyPost.length - 1][1].issueUpdates[0].fields;
+    ok(!last.customfield_1 && /Given a user/.test(JR.adfToText(last.description)), 'Jira refuses the AC field: the retry puts AC back in the description');
+    eq(rw.refused, { customfield_1: ['Task'] }, 'the refusal is reported with its issue type');
+    var stW = RM.clone(fsW);
+    JR.applyToState(stW, pW, rw, null);
+    eq(stW.meta.jira.fieldRefused, { customfield_1: ['Task'] }, 'and remembered in the document');
+    var key = rw.storyKeys.st1;
+    var pW2 = JR.plan(stW, JR.cfgOf(stW, {}), fmInfo());
+    ok(!pW2.updates.some(function (u) { return u.key === key && u.changed; }), 'the next sync keeps AC in the description: nothing to resend');
+    ok(pW2.notes.some(function (n) { return /Jira refused/.test(n) && /Acceptance criteria/.test(n); }), '…and says Jira refused it');
+  }).then(function () {
+    // discovery reads the field list and, when a field matches, the create screens
+    var fsD2 = fmState(), seenD = [];
+    var dc = { get: function (p) {
+      seenD.push(p);
+      if (/^\/rest\/api\/3\/project\//.test(p)) return Promise.resolve({ issueTypes: [{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' }] });
+      if (p === '/rest/api/3/field') return Promise.resolve([{ id: 'customfield_1', name: 'Acceptance Criteria', custom: true, schema: { type: 'string', custom: 'x:textarea' } }]);
+      var m = /issue\/createmeta\/HW\/issuetypes\/(\d+)\?startAt=(\d+)/.exec(p);
+      if (m && m[1] === '11') return Promise.resolve(m[2] === '0' ? { fields: [{ fieldId: 'summary' }], total: 2, startAt: 0, maxResults: 1 } : { fields: [{ fieldId: 'customfield_1' }], total: 2, startAt: 1, maxResults: 1 });
+      if (m) return Promise.reject(new Error('no'));
+      return Promise.resolve({});
+    } };
+    return JR.discover(dc, fsD2, JR.cfgOf(fsD2, {}), null).then(function (inf) {
+      eq(inf.fields.map(function (f) { return f.id; }), ['customfield_1'], 'discovery keeps the fillable field catalog');
+      ok(inf.screens['11'] && inf.screens['11'].customfield_1 && inf.screens['11'].summary, 'createmeta is read page by page per issue type');
+      ok(inf.screens['10'] === undefined, 'a createmeta that fails leaves that type unknown');
+      ok(!seenD.some(function (p) { return /createmeta\/HW\/issuetypes\/1\?/.test(p); }), 'Epic-level types with no mappable values are not read');
+      var dc2 = { get: function (p) { seenD.push(p); if (p === '/rest/api/3/field') return Promise.resolve([]); return dc.get(p); } };
+      seenD = [];
+      return JR.discover(dc2, fsD2, JR.cfgOf(fsD2, {}), null).then(function () {
+        ok(!seenD.some(function (p) { return /createmeta/.test(p); }), 'no matching field: no createmeta calls');
+      });
+    });
+  });
+  });
+}).then(function () {
+  console.log('— Epic parent: failed feature retype, move order, preview note');
+  function rsState() {
+    return RM.normalizeState({ meta: { title: 'E', timelineStart: '2026-07-27', numWeeks: 20, weeksPerSprint: 2, sprintAnchor: '2026-07-27', sprintAnchorNum: 1,
+      itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Epic' }, { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Story' }],
+      hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story'] }] },
+      jira: { project: 'HW', pushStories: true, pushEpics: false, sprints: false,
+        sent: { 'HW-5': { owner: 'feature:f', f: {}, labels: ['ws-data'], type: 'Story', sprint: 3 },
+          'HW-6': { owner: 'story:x', f: { parent: JR.hash(JSON.stringify({ key: 'HW-5' })) }, labels: ['feature-feat', 'ws-data'], type: 'Sub-task', sprint: null } } } },
+      phases: [{ id: 'p1', name: 'P' }],
+      items: [{ id: 'f', num: 1, phaseId: 'p1', feature: 'Feat', workstream: 'Data', jiraKey: 'HW-5', type: 'feature', stories: [{ id: 'x', num: 2, title: 'Child', type: 'story', jiraKey: 'HW-6' }] }] });
+  }
+  var rsTypes = JR.resolveTypes([{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story', hierarchyLevel: 0 }, { id: '12', name: 'Sub-task', subtask: true, hierarchyLevel: -1 }], rsState());
+  function rsInfo(r) { return { remote: r, types: rsTypes, startField: null, accounts: {}, notes: [] }; }
+  function rsClient(failFeature) {
+    var c = { calls: [] };
+    c.get = function (p) {
+      c.calls.push(['GET', p]);
+      if (/bulk\/queue\//.test(p)) return Promise.resolve({ status: p.split('/').pop() === 'HW-5' && failFeature ? 'FAILED' : 'COMPLETE' });
+      return Promise.resolve({ transitions: [] });
+    };
+    c.post = function (p, b) {
+      c.calls.push(['POST', p, b]);
+      if (/bulk\/issues\/move/.test(p)) { var k = Object.keys(b.targetToSourcesMapping)[0]; return Promise.resolve({ taskId: b.targetToSourcesMapping[k].issueIdsOrKeys[0] }); }
+      return Promise.resolve({});
+    };
+    c.put = function (p, b) { c.calls.push(['PUT', p, b]); if (b.fields && b.fields.issuetype) return Promise.reject(new Error('no')); return Promise.resolve(null); };
+    return c;
+  }
+  var rs = rsState(), rcfg = JR.cfgOf(rs, {});
+  var rr1 = { 'HW-5': { summary: 'Feat', type: 'Story', typeId: '10', parent: 'HW-1' }, 'HW-6': { summary: 'Child', type: 'Sub-task', typeId: '12', subtask: true, parent: 'HW-5' } };
+  var rp1 = JR.plan(rs, rcfg, rsInfo(rr1));
+  ok(rp1.notes.some(function (n) { return /HW-5 will become an Epic; it still has a parent and a sprint in Jira — if the type change fails, clear them in Jira and sync again/.test(n); }),
+    'the preview warns that the feature becoming an Epic still has a parent and a sprint');
+  var rc1 = rsClient(true);
+  return JR.apply(rp1, rc1, null).then(function (res1) {
+    var moves = rc1.calls.filter(function (c) { return c[0] === 'POST' && /bulk\/issues\/move/.test(c[1]); }).map(function (c) { return Object.keys(c[2].targetToSourcesMapping)[0]; });
+    var firstType = rc1.calls.filter(function (c) { return (c[0] === 'PUT' && c[2].fields && c[2].fields.issuetype) || (c[0] === 'POST' && /bulk\/issues\/move/.test(c[1])); })[0];
+    ok(firstType && firstType[0] === 'POST' && JSON.stringify(firstType[2]).indexOf('HW-6') !== -1, 'the story leaves Sub-task before the feature becomes an Epic');
+    eq(moves[0], 'HW,10', '…its move is the first type change');
+    ok(!(res1.sent['HW-6'] && res1.sent['HW-6'].f.parent), 'a parent held back (feature retype failed) is not left in the record');
+    var s2 = RM.clone(rs); JR.applyToState(s2, rp1, res1, null);
+    var rr3 = { 'HW-5': { summary: 'Feat', type: 'Epic', typeId: '1', parent: null }, 'HW-6': { summary: 'Child', type: 'Story', typeId: '10', parent: null } };
+    var rp3 = JR.plan(s2, rcfg, rsInfo(rr3));
+    var u6 = rp3.updates.filter(function (u) { return u.key === 'HW-6'; })[0];
+    eq(u6 && u6.fields.parent, { key: 'HW-5' }, 'once the feature is an Epic, the next sync sends the story’s parent');
+    // Jira refusing the parent: record drops it too
+    var rs4 = rsState();
+    // the feature is an Epic already; the story is still a Sub-task whose record holds the sub-task-era parent hash
+    var rr4 = { 'HW-5': { summary: 'Feat', type: 'Epic', typeId: '1', parent: null }, 'HW-6': { summary: 'Child', type: 'Sub-task', typeId: '12', subtask: true, parent: 'HW-5' } };
+    rs4.meta.jira.sent['HW-5'].type = 'Epic'; rs4.meta.jira.sent['HW-5'].sprint = null;
+    var rp4 = JR.plan(rs4, rcfg, rsInfo(rr4));
+    var rc4 = rsClient(false);
+    rc4.put = function (p, b) {
+      rc4.calls.push(['PUT', p, b]);
+      if (b.fields && b.fields.parent) { var e = new Error('bad parent'); e.data = { errors: { parent: 'Please select valid parent issue' } }; return Promise.reject(e); }
+      return Promise.resolve(null);
+    };
+    return JR.apply(rp4, rc4, null).then(function (res4) {
+      ok(rc4.calls.some(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-6' && c[2].fields.parent; }), 'after the move the parent is sent');
+      ok(res4.sent['HW-6'] && !res4.sent['HW-6'].f.parent, 'a parent Jira refused is not recorded as sent');
+    });
   });
 }).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');

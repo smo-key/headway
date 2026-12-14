@@ -3452,6 +3452,31 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   J.saveCreds({ email: 'me@example.com', token: 'TOK2' });
   window.HeadwayApp.openSetup('jira');
   ok(/not tied to a site yet/.test(doc.querySelector('#jiraSettingsCard').textContent) && !!doc.querySelector('#jrBind'), 'an unbound login says so and offers the button');
+  // Setup → Jira: Field mapping — one row per Headway field, Auto shows its match
+  J.lastFields = J.fieldCatalog([
+    { id: 'customfield_1', name: 'Acceptance Criteria', custom: true, schema: { type: 'string', custom: 'x:textarea' } },
+    { id: 'customfield_6', name: 'Other text', custom: true, schema: { type: 'string', custom: 'x:textarea' } }]);
+  window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira.fieldRefused = { customfield_6: ['Task'] }; })");
+  window.HeadwayApp.openSetup('jira');
+  const fmCard = doc.querySelector('#jiraSettingsCard');
+  ok(/Field mapping/.test(fmCard.textContent), 'Setup → Jira has a Field mapping section');
+  const acSel = fmCard.querySelector('select[data-jrfield="ac"]');
+  ok(!!acSel && !!fmCard.querySelector('select[data-jrfield="notes"]') && !!fmCard.querySelector('select[data-jrfield="enables"]'), 'a row per Headway field');
+  eqS(acSel && acSel.getAttribute('aria-label'), 'Jira field for Acceptance criteria', 'each select is labelled for screen readers');
+  ok(acSel && /Auto.*Acceptance Criteria/.test(acSel.options[0].textContent), 'Auto names the field it matched');
+  ok(acSel && /Auto.*description/i.test(fmCard.querySelector('select[data-jrfield="enables"]').options[0].textContent), 'Auto without a match says description section');
+  ok(acSel && Array.prototype.some.call(acSel.options, function (o) { return o.value === 'customfield_6' && /Other text/.test(o.textContent); }), 'every Jira field is offered by name');
+  acSel.value = 'customfield_6';
+  acSel.dispatchEvent(new window.Event('change', { bubbles: true }));
+  eqS(state().meta.jira.fieldMap, { ac: 'customfield_6' }, 'picking a field saves it in the document');
+  ok(!state().meta.jira.fieldRefused || !state().meta.jira.fieldRefused.customfield_6, '…and clears an old refusal of that field');
+  window.HeadwayApp.openSetup('jira');
+  const acSel2 = doc.querySelector('#jiraSettingsCard select[data-jrfield="ac"]');
+  eqS(acSel2.value, 'customfield_6', 'the choice shows when Setup opens again');
+  acSel2.value = 'auto';
+  acSel2.dispatchEvent(new window.Event('change', { bubbles: true }));
+  eqS(state().meta.jira.fieldMap, {}, 'Auto removes the override');
+  J.lastFields = null;
   setDocSite('https://x.atlassian.net');
   click(doc.querySelector('#viewTabs [data-view="planning"]'));
   window.localStorage.removeItem('headway-jira-v1');
