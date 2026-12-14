@@ -190,3 +190,34 @@
 - [ ] **Step 3: Implement.** Use a small tag tokenizer (regex over `<\/?([a-z0-9]+)[^>]*>`) with a stack of open blocks and active marks. Inline text outside any block goes into an implicit paragraph. `P`/`DIV` close the current paragraph and open a new one. `LI` content's inline runs become the listItem's paragraphs. Change existing tests that asserted the old plain-text description shape to the new shape, and say which ones in your report. In `JR.fingerprint`, hash the raw HTML of the rich fields (description, enables, outOfScope, extDeps, notes, story description/ac) instead of `RM.htmlToText(...)`.
 - [ ] **Step 4:** Run `make test`. Expected: all pass.
 - [ ] **Step 5:** Commit `js/jira.js tests/jira.test.js` with the message `feat(jira): sync rich text to Jira as formatted ADF`.
+
+### Task 7: Send only fields changed in Headway since the last sync (spec §5)
+
+**Files:**
+- Modify: `js/jira.js`: `JR.plan` (feature/story/epic update branches, `placeInSprint`, retypes from Task 5), apply (labels as update ops; return what was actually sent), `JR.applyToState` (~952; write `meta.jira.sent`), the FNV helper (factor `JR.hash(str) -> string` out of `JR.fingerprint`, keeping the fingerprint's output identical)
+- Modify: `js/ai.js` `syncJira` (counts only)
+- Test: `tests/jira.test.js`
+
+**Interfaces:**
+- Consumes: Task 5's `plan.retypes` and `info.remote[KEY].type`; Task 6's ADF fields (hash `JSON.stringify(value)`).
+- Produces:
+  - `meta.jira.sent: { [KEY]: { f: { [field]: hash }, labels: string[], type: string, sprint: number|null } }`.
+  - Plan update entries carry `fields` (only changed fields, excluding labels), `labelOps: { add: [], remove: [] }`, and `record` (the full new record to store if the update succeeds).
+  - `result.sent: { [KEY]: record }`: only for issues whose create/update fully succeeded. `JR.applyToState` merges it into `s.meta.jira.sent`. A partial failure keeps the old record for the fields that failed.
+
+- [ ] **Step 1: Write failing tests** in `tests/jira.test.js`:
+  - `no record → full update` (the C rule): a linked item with no `sent` entry → its update carries every field as today, and `labelOps.add` equals all labels.
+  - `record matches → no update`: after `applyToState` records a sync, planning again with nothing changed → `plan.updates` has no entry for that key and `counts.update === 0`.
+  - `only the changed field is sent`: changing the item's title only → the update's `fields` is exactly `{ summary: ... }`.
+  - `Jira-only edits survive`: the remote has a different summary, Headway is unchanged since the record → no update.
+  - `labels as ops`: last sent `['ws-data','size-m']`, Headway now `['ws-data','size-l']` → `labelOps` `{ add:['size-l'], remove:['size-m'] }`, and the apply PUT body has `update.labels` `[{add:'size-l'},{remove:'size-m'}]` with no `fields.labels`.
+  - `sprint unchanged → no move; sprint changed → move`.
+  - `retype only when the mapping changed`: recorded type `Story`, mapping still `Story`, Jira says `Task` → no retype. Mapping changed to `Bug` → retype.
+  - `epic date update skipped when unchanged`.
+  - `failed PUT not recorded`: a fake 400 on HW-10 → `result.sent['HW-10']` is absent, and the next plan still sends the change.
+  - `creates are recorded`: a new feature → after apply and `applyToState`, `meta.jira.sent[newKey].f.summary` is set.
+  - `fingerprint unchanged by sent`: writing `meta.jira.sent` doesn't change `JR.fingerprint(state)`.
+- [ ] **Step 2:** Run `NODE_PATH=./node_modules node tests/jira.test.js`. Expected: the new assertions fail.
+- [ ] **Step 3: Implement.** Hash each field as `JR.hash(JSON.stringify(value))`. Compare against `cfg`'s document state through `state.meta.jira.sent`. Skip the update entry when `fields` is empty, `labelOps` is empty and no retype is due. The preview's "linked issue(s) to update" count follows automatically. Update existing tests that assumed every linked issue is always updated, and list them in your report.
+- [ ] **Step 4:** Run `make test`. Expected: all pass.
+- [ ] **Step 5:** Commit `js/jira.js js/ai.js tests/jira.test.js` with the message `feat(jira): send only fields changed in Headway since the last sync`.

@@ -161,3 +161,36 @@ paragraphs.
   the same rule.
 - Out of scope: the Export → Jira CSV file (its import format is wiki markup).
   Possible follow-up.
+
+## 5. Addendum (2026-12-14): Jira is the source of truth once synced
+
+**Why.** People edit issues in Jira after the first sync, and today every sync
+re-sends every field of every linked issue, overwriting those edits. The user's
+rule: once an issue is synced, Jira owns it. Headway sends only what changed in
+Headway since the last sync, and reads back nothing except Done (as today).
+
+**Behaviour (decided with the user; details are controller rulings)**
+- **Last-sent record:** for each Jira key, the document keeps a record of what
+  Headway last sent, in `meta.jira.sent[KEY] = { f: { field: hash }, labels: [..],
+  type: 'Story', sprint: <num> }`. It is in the document, not on the machine,
+  so a teammate's sync sees it too. Hashes are short (FNV, as the fingerprint uses).
+- **Update:** a field goes to Jira only when its Headway value's hash differs
+  from the recorded one. An issue with no changed fields is not updated at all
+  and doesn't count in the preview.
+- **Labels** go as `update.labels: [{add: x}, {remove: y}]`, the difference
+  between Headway's current labels and the last-sent labels. Labels added only
+  in Jira are never removed.
+- **Sprint:** an issue is moved only when its Headway sprint number differs from
+  the recorded one.
+- **Issue type (Task 5):** an issue is re-typed only when the resolved type
+  differs from the recorded `type`. A type changed by hand in Jira survives. With
+  no record, use Task 5's rule (compare to Jira's actual type).
+- **Epic date updates** follow the same rule, keyed by the epic's Jira key.
+- **No record yet** (existing issues, first sync after this ships): send
+  everything, as today, then record it. The **user chose this** (option C).
+  It also delivers Task 6's formatted descriptions to existing issues once.
+- **Creates** record everything they sent. A failed PUT, retype or sprint move
+  is **not** recorded, so the next sync retries it.
+- Done keeps its current two-way behaviour. Auto-sync triggering (the fingerprint)
+  is unchanged.
+- **Out of scope:** reading other fields back from Jira into Headway.
