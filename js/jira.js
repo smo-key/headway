@@ -334,6 +334,24 @@
     // no project info yet: assume the default Sub-task nesting
     return r ? !!r.subtask : true;
   }
+  // the Headway type of obj maps to an Epic-level Jira type: the project's
+  // hierarchy level 1 when Jira told us, else a type named Epic
+  function isEpicLevel(info, state, obj, kind) { return epicLevelKey(info, state, RM.typeOf(state, obj, kind).key); }
+  function epicLevelKey(info, state, key) {
+    var r = info && info.types && info.types.byKey && info.types.byKey[key];
+    if (r && typeof r.hierarchyLevel === 'number') return r.hierarchyLevel === 1;
+    return /^epic$/i.test(r ? r.name : RM.jiraTypeName(state, key));
+  }
+  // features that are Epics in Jira: no epic parent, no sprint, and their
+  // standard-type stories become their children (parent = the feature)
+  JR.featureIsEpic = function (state, it, info) { return isEpicLevel(info, state, it, 'feature'); };
+  // Setup's hint: some feature-level type maps to an Epic-level Jira type
+  JR.featuresAreEpics = function (state, types) {
+    return RM.levelOf(state, 'feature').types.some(function (k) { return epicLevelKey({ types: types }, state, k); });
+  };
+  JR.storyUnderEpic = function (state, it, st, info) {
+    return JR.featureIsEpic(state, it, info) && !isSubtask(info, state, st) && !isEpicLevel(info, state, st, 'story');
+  };
   function withDates(f, meta, startDay, durDays, deadline, info) {
     var on = startDay != null && durDays != null;
     var start = on ? iso(meta, startDay) : null;
@@ -392,7 +410,8 @@
         JR.htmlToAdf(st.description),
         section('Acceptance criteria', st.ac)
       ])),
-      labels: ['feature-' + slug(it.feature), it.workstream ? 'ws-' + slug(it.workstream) : '']
+      // a story parented to its Epic-level feature needs no feature-… label
+      labels: [JR.storyUnderEpic(state, it, st, info) ? '' : 'feature-' + slug(it.feature), it.workstream ? 'ws-' + slug(it.workstream) : '']
         .concat(tagLabels(st)).filter(Boolean)
     };
     var pr = priorityField(RM.prioritySchemeOf(state, 'story'), st.priority);
@@ -500,7 +519,7 @@
       sprints: null, notes: (info.notes || []).slice() };
     // stories nest under their feature only as sub-tasks; any other type
     // sits beside the feature (same level) and is tied to it with a link
-    var anyFlat = false;
+    var anyFlat = false, anyUnder = false, anyWait = false;
     // what Headway last sent per Jira key; an issue without a record gets
     // everything once (the first sync after records began)
     var sentAll = (meta.jira && meta.jira.sent) || {};
@@ -544,7 +563,8 @@
     if (cfg.pushEpics) {
       var seen = {};
       work.forEach(function (it) {
-        if (!it.epic || epicKey[it.epic] || seen[it.epic]) return;
+        // a feature that is an Epic in Jira cannot sit under one
+        if (!it.epic || epicKey[it.epic] || seen[it.epic] || JR.featureIsEpic(state, it, info)) return;
         seen[it.epic] = true;
         var epf = JR.epicFields(it.epic, cfg, info, state);
         plan.epics.push({ name: it.epic, fields: epf, record: { owner: 'epic:' + it.epic, sprint: null } });
@@ -602,24 +622,27 @@
     // apply (an issue with nothing to send has no update entry)
     plan.keys = {};
     work.forEach(function (it) {
-      var parent = it.epic ? (epicKey[it.epic] || null) : null;
+      // an Epic-level feature never gets an epic parent (nor sends one
+      // again), and is not placed in sprints (Jira keeps epics off them)
+      var featEpic = JR.featureIsEpic(state, it, info), featRetype = null;
+      var parent = it.epic && !featEpic ? (epicKey[it.epic] || null) : null;
       var fields = JR.featureFields(state, it, cfg, parent, info);
-      var entry = { id: it.id, num: it.num, title: it.feature, epic: it.epic || '', fields: fields, kind: 'feature', owner: 'feature:' + it.id };
+      var entry = { id: it.id, num: it.num, title: it.feature, epic: featEpic ? '' : it.epic || '', fields: fields, kind: 'feature', owner: 'feature:' + it.id };
       if (it.jiraKey && remote[it.jiraKey] === null) { plan.missing.push({ kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature }); return; }
       var prev = recOf(it.jiraKey, entry.owner);
-      var fday = sched(it) ? it.startDay : null;
-      var moves = placeInSprint({ kind: 'feature', id: it.id }, fday, prev, it.jiraKey);
+      var fday = sched(it) && !featEpic ? it.startDay : null;
+      var moves = featEpic ? false : placeInSprint({ kind: 'feature', id: it.id }, fday, prev, it.jiraKey);
       if (it.jiraKey) {
         plan.keys['feature:' + it.id] = it.jiraKey;
         entry.key = it.jiraKey;
         gate(entry, updFields(fields), fields.labels, fields.issuetype.name, sprintRec(fday, prev));
         var rt = retypeOf(info, state, it, 'feature', remote[it.jiraKey], { kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature, parentKey: null },
           prev && prev.type);
-        if (rt) plan.retypes.push(rt);
+        if (rt) { plan.retypes.push(rt); featRetype = rt; }
         var cu = typeCaughtUp(info, state, it, 'feature', remote[it.jiraKey], prev && prev.type);
         if (cu || moves === 'record') plan.catchUps.push(it.jiraKey);
         // an epic created in this run becomes its parent during apply
-        if (cfg.pushEpics && it.epic && !epicKey[it.epic]) entry.changed = true;
+        if (cfg.pushEpics && it.epic && !featEpic && !epicKey[it.epic]) entry.changed = true;
         if (entry.changed || rt || moves || cu) plan.updates.push(entry);
         // done is sticky in both directions: Jira's Done comes back to
         // Headway; Headway's Done moves the Jira issue to a done status
@@ -634,10 +657,19 @@
       if (cfg.pushStories) {
         it.stories.forEach(function (st) {
           var nest = isSubtask(info, state, st);
-          if (!nest) anyFlat = true;
-          var sf = JR.storyFields(state, it, st, cfg, nest ? (it.jiraKey || null) : null, info);
-          var se = { id: st.id, itemId: it.id, title: st.title, fields: sf, kind: 'story', owner: 'story:' + st.id, nest: nest };
-          if (!nest) plan.storyLinks.push({ storyId: st.id, itemId: it.id });
+          // under an Epic-level feature a standard story is its child: a
+          // real parent, no Relates link, no feature-… label. While the
+          // feature is being retyped to Epic in this run, an existing
+          // story's update waits for that retype to go through (waitFor)
+          // and a new one is created without a parent (the next sync sets it)
+          var under = !nest && JR.storyUnderEpic(state, it, st, info);
+          var wait = under && featRetype ? [it.jiraKey] : null;
+          if (!nest && !under) anyFlat = true;
+          if (under) anyUnder = true;
+          if (wait) anyWait = true;
+          var sf = JR.storyFields(state, it, st, cfg, nest || (under && !(wait && !st.jiraKey)) ? (it.jiraKey || null) : null, info);
+          var se = { id: st.id, itemId: it.id, title: st.title, fields: sf, kind: 'story', owner: 'story:' + st.id, nest: nest, under: under, waitFor: wait };
+          if (!nest && !under) plan.storyLinks.push({ storyId: st.id, itemId: it.id });
           if (st.jiraKey && remote[st.jiraKey] === null) { plan.missing.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title }); return; }
           var sprev = recOf(st.jiraKey, se.owner);
           // sub-tasks follow their parent's sprint in Jira; other story
@@ -650,11 +682,27 @@
             se.key = st.jiraKey;
             gate(se, updFields(sf), sf.labels, sf.issuetype.name, sprintRec(sday, sprev));
             var srt = retypeOf(info, state, st, 'story', remote[st.jiraKey],
-              { kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, parentKey: it.jiraKey || null }, sprev && sprev.type);
+              { kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, parentKey: it.jiraKey || null, under: under }, sprev && sprev.type);
             if (srt) plan.retypes.push(srt);
+            var srm = remote[st.jiraKey];
+            if (under && srt && srt.fromSubtask && sf.parent) {
+              // a sub-task moved to a standard type loses its parent in the
+              // move: the feature goes back on as Parent once the move is done
+              se.fields.parent = sf.parent;
+              se.changed = true;
+              se.waitFor = (se.waitFor || []).concat([st.jiraKey]);
+            } else if (under && se.fields.parent && srm && srm.parent && srm.parent === se.fields.parent.key) {
+              // the parent Headway wants is in Jira already (set by hand, or
+              // before records began): nothing to send, the record catches up
+              delete se.fields.parent;
+              se.caughtF = { parent: se.record.f.parent };
+              se.changed = !!(Object.keys(se.fields).length || se.labelOps.add.length || se.labelOps.remove.length);
+              plan.catchUps.push(st.jiraKey);
+              plan.updates.push(se);
+            }
             var scu = typeCaughtUp(info, state, st, 'story', remote[st.jiraKey], sprev && sprev.type);
             if (scu || smoves === 'record') plan.catchUps.push(st.jiraKey);
-            if (se.changed || srt || smoves || scu) plan.updates.push(se);
+            if ((se.changed || srt || smoves || scu) && plan.updates.indexOf(se) === -1) plan.updates.push(se);
             var sr = remote[st.jiraKey];
             if (sr && sr.done && !st.done) plan.pulls.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, done: true, status: sr.status });
             if (sr && !sr.done && st.done) plan.transitions.push({ kind: 'story', id: st.id, key: st.jiraKey, title: st.title });
@@ -669,6 +717,14 @@
     if (cfg.pushStories && anyFlat && info.types && info.types.known) {
       plan.notes.push('Some ' + RM.levelLabel(state, 'story', true).toLowerCase() + ' use a type that is not a sub-task in Jira; they are created beside their ' +
         RM.levelLabel(state, 'feature').toLowerCase() + ', linked to it and labelled feature-….');
+    }
+    if (cfg.pushStories && anyUnder) {
+      plan.notes.push(RM.levelLabel(state, 'feature', true) + ' are Epics in Jira; their ' + RM.levelLabel(state, 'story', true).toLowerCase() +
+        ' get the ' + RM.levelLabel(state, 'feature').toLowerCase() + ' as their Parent.');
+    }
+    if (anyWait) {
+      plan.notes.push('Some ' + RM.levelLabel(state, 'story', true).toLowerCase() + ' get their Parent once their ' +
+        RM.levelLabel(state, 'feature').toLowerCase() + '’s type change to Epic goes through (new ones on the next sync).');
     }
     // dependency links: "X blocks Y" for every dep whose two ends will both
     // have keys once creates land (resolved in apply); milestones excluded
@@ -867,7 +923,7 @@
   };
 
   // ------------------------------------------------------------ discover
-  // { KEY: { summary, done, status, cat, type, typeId, subtask } | null (not
+  // { KEY: { summary, done, status, cat, type, typeId, subtask, parent } | null (not
   // found) } — one GET per key,
   // a few in flight; a bad key must not sink the whole sync
   // sprintField (optional): the site's Sprint custom field id; each record
@@ -878,13 +934,14 @@
     function next() {
       if (i >= uniq.length) return Promise.resolve();
       var key = uniq[i++];
-      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype' + (sprintField ? ',' + sprintField : '')).then(function (iss) {
+      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype,parent' + (sprintField ? ',' + sprintField : '')).then(function (iss) {
         var st = iss && iss.fields && iss.fields.status;
         var ty = iss && iss.fields && iss.fields.issuetype;
         out[key] = { summary: iss && iss.fields ? iss.fields.summary : '',
           done: !!(st && st.statusCategory && st.statusCategory.key === 'done'), status: st ? st.name : '',
           cat: st && st.statusCategory ? st.statusCategory.key || '' : '',
-          type: ty ? ty.name || '' : '', typeId: ty ? ty.id || null : null, subtask: !!(ty && ty.subtask) };
+          type: ty ? ty.name || '' : '', typeId: ty ? ty.id || null : null, subtask: !!(ty && ty.subtask),
+          parent: iss && iss.fields && iss.fields.parent ? iss.fields.parent.key || null : null };
         if (sprintField) {
           var sv = iss && iss.fields ? iss.fields[sprintField] : null;
           out[key].sprintKnown = true;
@@ -980,7 +1037,7 @@
       esc(st.n) + '</span>';
   };
   // the project's issue types resolved per Headway type key:
-  // { byKey: { key: { name, subtask, id } }, known, notes }
+  // { byKey: { key: { name, subtask, id, hierarchyLevel } }, known, notes }
   JR.resolveTypes = function (issueTypes, state) {
     var list = Array.isArray(issueTypes) ? issueTypes : [];
     function byName(n) { return n ? list.filter(function (t) { return lc(t.name) === lc(n); })[0] : null; }
@@ -998,6 +1055,7 @@
       }
       out.byKey[t.key] = { name: hit ? hit.name : want, subtask: !!(hit && hit.subtask) };
       if (hit && hit.id != null) out.byKey[t.key].id = String(hit.id);
+      if (hit && typeof hit.hierarchyLevel === 'number') out.byKey[t.key].hierarchyLevel = hit.hierarchyLevel;
     });
     return out;
   };
@@ -1263,7 +1321,7 @@
         result.created += n;
         plan.features.forEach(function (f) { if (f.key) result.itemKeys[f.id] = f.key; });
         plan.stories.forEach(function (s) {
-          if (s.nest !== false && !s.fields.parent && result.itemKeys[s.itemId]) s.fields.parent = { key: result.itemKeys[s.itemId] };
+          if ((s.nest !== false || (s.under && !s.waitFor)) && !s.fields.parent && result.itemKeys[s.itemId]) s.fields.parent = { key: result.itemKeys[s.itemId] };
         });
         // a nesting story whose feature never got a key cannot be created
         var ready = plan.stories.filter(function (s) { return s.nest === false || !!s.fields.parent; });
@@ -1309,6 +1367,17 @@
         Object.keys(dropped).forEach(function (f) { dropField(plan.updates, f); });
         var i = 0;
         function put(u, retry) {
+          // a story whose feature is being retyped to Epic takes its parent
+          // (and loses its feature-… label) only once that went through;
+          // otherwise the rest is sent and the record keeps neither, so the
+          // next sync tries again
+          if (u.waitFor && !u.waitFor.every(function (k) { return retypedOk.some(function (r) { return r.key === k; }); })) {
+            delete u.fields.parent;
+            var keep = u.labelOps.remove.filter(function (l) { return /^feature-/.test(l); });
+            u.labelOps.remove = u.labelOps.remove.filter(function (l) { return keep.indexOf(l) === -1; });
+            u.record.labels = u.record.labels.concat(keep);
+            u.waitFor = null;
+          }
           var ops = u.labelOps ? u.labelOps.add.map(function (l) { return { add: l }; })
             .concat(u.labelOps.remove.map(function (l) { return { remove: l }; })) : [];
           // what this issue takes if the PUT goes through: the fields as sent,
@@ -1378,10 +1447,10 @@
         var todo = [];
         plan.stories.forEach(function (st) {
           if (!st.key) return;
-          if (st.nest === false || st.unnested) todo.push({ story: st.key, feature: keyOf['feature:' + st.itemId], title: st.title });
+          if ((st.nest === false && !st.under) || st.unnested) todo.push({ story: st.key, feature: keyOf['feature:' + st.itemId], title: st.title });
         });
         retypedOk.forEach(function (r) {
-          if (r.kind !== 'story' || !r.fromSubtask || r.toSubtask) return;
+          if (r.kind !== 'story' || !r.fromSubtask || r.toSubtask || r.under) return;
           todo.push({ story: r.key, feature: keyOf['feature:' + r.itemId] || r.parentKey, title: r.title });
         });
         todo = todo.filter(function (t) { return !!t.feature; });
@@ -1523,6 +1592,8 @@
         if (!took || !u.record) return;
         var rec = { owner: u.record.owner, f: shallow((u.prev && u.prev.f) || {}), labels: took.labels,
           type: retypeFailed[u.key] ? ((u.prev && u.prev.type) || null) : u.record.type, sprint: sprintOf(u) };
+        // fields Jira already had as Headway wants them
+        Object.keys(u.caughtF || {}).forEach(function (k) { if (u.caughtF[k]) rec.f[k] = u.caughtF[k]; });
         // fields whose hash did not move are in the old record already
         Object.keys(took.fields).forEach(function (k) { rec.f[k] = JR.hash(JSON.stringify(took.fields[k])); });
         result.sent[u.key] = rec;
@@ -2486,6 +2557,8 @@
       '<div class="m-sec"><label>Start date field id</label>' + inp('jrStartField', d.startField, 'found automatically') + '</div>' +
       '</div>' +
       ck('jrPushEpics', d.pushEpics, 'Create an epic per Headway epic and parent features to it') +
+      (JR.featuresAreEpics(st, JR.lastTypes) ? '<div class="m-hint">' + esc(RM.levelLabel(st, 'feature', true)) + ' are Epics in Jira; their ' +
+        esc(RM.levelLabel(st, 'story', true).toLowerCase()) + ' are parented to them.</div>' : '') +
       ck('jrPushStories', d.pushStories, 'Sync stories as their own issues under the feature') +
       ck('jrSprints', d.sprints, 'Place issues in the board’s sprints by start date, creating missing sprints') +
       ck('jrAuto', d.auto, 'Sync automatically every 5 minutes once anything is linked to Jira') +

@@ -7,6 +7,12 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
+## Unreleased
+
+### Improved
+
+- **Features can be Epics in Jira, with their stories as children**: map the Feature type to Jira's Epic (Setup → Hierarchy) and the Story type to Story, and a sync gives each story its feature as Parent instead of a "Relates" link and a feature-… label. Moving a story to another feature in Headway re-parents it in Jira; a parent changed by hand in Jira is left alone. Turn off "Create an epic per Headway epic…" in Setup → Jira Integration so no extra epics are made.
+
 ## 1.2.0 — 2026-12-14
 
 ### New
