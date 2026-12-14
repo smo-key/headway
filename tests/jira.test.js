@@ -1958,7 +1958,15 @@ JR.apply(plan, client, null).then(function (result) {
   // no match in options -> stays in the description
   var fsN = fmState(); fsN.items[0].custom.cRisk = 'Catastrophic';
   var fN = JR.plan(fsN, fcfg, fmInfo()).features[0].fields;
-  ok(fN.customfield_4 === undefined && /Risk level/.test(descText(fN)) && /Catastrophic/.test(descText(fN)), 'a value with no matching option stays in the description');
+  ok(fN.customfield_4 === undefined && !/Risk level|Catastrophic/.test(descText(fN)), 'a custom column value with no matching option is not sent (as before mapping)');
+  var fsN2 = fmState({ fieldMap: { cRisk: 'desc' } }); fsN2.items[0].custom.cRisk = 'Catastrophic';
+  ok(/Risk level/.test(descText(JR.plan(fsN2, JR.cfgOf(fsN2, {}), fmInfo()).features[0].fields)), '…only an explicit Description section puts it in the description');
+  var fsN3 = fmState(); fsN3.items[0].notes = '<p>x</p>';
+  var noNotes = {}; Object.keys(allOn).forEach(function (k) { if (k !== 'customfield_2') noNotes[k] = allOn[k]; });
+  ok(/Notes/.test(descText(JR.plan(fsN3, fcfg, fmInfo({ 10: noNotes, 11: noNotes })).features[0].fields)), 'a built-in section with no usable field stays in the description (as before)');
+  // story built-in sections other than AC were never sent: same rule as custom columns
+  var fsSt = fmState(); fsSt.items[0].stories[0].custom.notes = '<p>story note</p>';
+  ok(!/story note/.test(descText(JR.plan(fsSt, fcfg, fmInfo({ 10: allOn, 11: noNotes })).stories[0].fields)), 'a story column never sent before stays unsent without a field');
   // non-numeric into a number field
   var fsS = fmState(); fsS.items[0].stories[0].size = '';
   ok(!('customfield_3' in JR.plan(fsS, fcfg, fmInfo()).stories[0].fields), 'an empty size sends nothing on create');
@@ -1973,8 +1981,15 @@ JR.apply(plan, client, null).then(function (result) {
   // no catalog at all: everything in the description
   var infoNoF = fmInfo(); delete infoNoF.fields;
   var fpNF = JR.plan(fs0, fcfg, infoNoF);
-  ok(/Given a user/.test(descText(fpNF.stories[0].fields)) && /Some notes/.test(descText(fpNF.features[0].fields)) && /Risk level/.test(descText(fpNF.features[0].fields)),
-    'without Jira’s field list, AC, notes and custom columns are description sections');
+  ok(/Given a user/.test(descText(fpNF.stories[0].fields)) && /Some notes/.test(descText(fpNF.features[0].fields)) && !/Risk level/.test(descText(fpNF.features[0].fields)),
+    'without Jira’s field list, AC and notes are description sections; custom columns are not sent');
+  // size -> Story points only where createmeta shows the field on that type's screen
+  var fsP = fmState(); RM.setSizeScheme(fsP, 'points5', 'feature'); fsP.items[0].size = '3';
+  var noPts = {}; Object.keys(allOn).forEach(function (k) { if (k !== 'customfield_3') noPts[k] = allOn[k]; });
+  eq(JR.plan(fsP, JR.cfgOf(fsP, {}), fmInfo()).features[0].fields.customfield_3, 3, 'a numeric feature size goes to Story points when the feature type’s screen has it');
+  var pNo = JR.plan(fsP, JR.cfgOf(fsP, {}), fmInfo({ 10: noPts, 11: allOn }));
+  ok(!('customfield_3' in pNo.features[0].fields) && !pNo.notes.some(function (n) { return /Size/.test(n); }), '…not sent (and no note) when the screen lacks it, e.g. an Epic');
+  ok(!('customfield_3' in JR.plan(fsP, JR.cfgOf(fsP, {}), fmInfo(null)).features[0].fields), '…and not sent automatically when the screen could not be read');
   // explicit choices
   var fsD = fmState({ fieldMap: { ac: 'desc' } });
   var sD = JR.plan(fsD, JR.cfgOf(fsD, {}), fmInfo()).stories[0].fields;

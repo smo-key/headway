@@ -437,7 +437,8 @@
   };
   // the Jira field one Headway field goes to on one issue type:
   // { field, allowed } or null (description / not sent); notes collects why not
-  function targetOf(state, info, hw, typeKey, kind, notes) {
+  // fallback: the text's place without a field ('desc' or 'none')
+  function targetOf(state, info, hw, typeKey, kind, notes, fallback) {
     var choice = fieldMapOf(state)[hw.key] || 'auto';
     var cat = info && info.fields;
     if (choice === 'desc' || !cat) return null;
@@ -445,7 +446,9 @@
     var t = info.types && info.types.byKey && info.types.byKey[typeKey];
     var tname = t ? t.name : RM.jiraTypeName(state, typeKey);
     var screen = t && t.id != null && info.screens ? info.screens[t.id] : null;
-    var where = hw.size ? 'not sent' : 'kept in the description';
+    var where = fallback === 'desc' ? 'kept in the description' : 'not sent';
+    // story points only where Jira's create screen shows them (Epics usually don't)
+    if (hw.size && choice === 'auto' && !screen) return null;
     var cands = choice === 'auto' ? JR.autoCandidates(hw, cat) : cat.filter(function (f) { return f.id === choice; });
     if (!cands.length) {
       if (choice !== 'auto' && notes) notes[hw.label + ': Jira has no field ' + choice + ' — ' + where + ' (pick another in Setup → Jira Integration)'] = true;
@@ -512,8 +515,10 @@
         if (hw.key === 'ac') html = obj.ac;
         else { if (!col || !RM.scopeColShows(col, 'story')) return; html = obj.custom && obj.custom[hw.key]; }
       }
-      // built-ins keep their canonical heading (as before mapping existed)
-      out.push({ hw: hw, title: RM.SCOPE_BUILTIN_LABELS[hw.key] || hw.label, html: html || '' });
+      // built-ins keep their canonical heading (as before mapping existed);
+      // legacy: a section the description carried before mapping existed
+      var legacy = kind === 'feature' ? ['enables', 'outOfScope', 'extDeps', 'notes'].indexOf(hw.key) !== -1 : hw.key === 'ac';
+      out.push({ hw: hw, title: RM.SCOPE_BUILTIN_LABELS[hw.key] || hw.label, html: html || '', legacy: legacy });
     });
     return out;
   }
@@ -524,17 +529,23 @@
     var typeKey = RM.typeOf(state, obj, kind).key;
     var parts = head.map(function (b) { return { blocks: b, field: null }; });
     var notes = ctx && ctx.notes, bad = {};
+    var map = fieldMapOf(state);
     extrasOf(state, obj, kind).forEach(function (x) {
-      var t = targetOf(state, info, x.hw, typeKey, kind, notes);
+      // without a usable field: the sections the description always had stay
+      // there; anything never sent before (custom columns, story columns
+      // other than AC, feature AC) goes in only when "Description section"
+      // is picked for it — else it is not sent, as before mapping
+      var fallback = !x.hw.size && (x.legacy || map[x.hw.key] === 'desc') ? 'desc' : 'none';
+      var t = targetOf(state, info, x.hw, typeKey, kind, notes, fallback);
       var v = t ? JR.fieldValue(t.field.kind, x.html, t.allowed) : undefined;
       if (t && v !== undefined) {
         f[t.field.id] = v;
         if (ctx) (ctx.mapped = ctx.mapped || {})[t.field.id] = true;
-        if (!x.hw.size && v !== null) parts.push({ blocks: section(x.title, x.html), field: t.field.id });
+        if (fallback === 'desc' && v !== null) parts.push({ blocks: section(x.title, x.html), field: t.field.id });
         return;
       }
-      if (t && notes && !bad[x.hw.key]) { bad[x.hw.key] = true; notes['Some ' + x.hw.label + ' values don’t fit Jira’s ' + t.field.name + ' field — ' + (x.hw.size ? 'not sent' : 'kept in the description')] = true; }
-      if (!x.hw.size) parts.push({ blocks: section(x.title, x.html), field: null });
+      if (t && notes && !bad[x.hw.key]) { bad[x.hw.key] = true; notes['Some ' + x.hw.label + ' values don’t fit Jira’s ' + t.field.name + ' field — ' + (fallback === 'desc' ? 'kept in the description' : 'not sent')] = true; }
+      if (fallback === 'desc') parts.push({ blocks: section(x.title, x.html), field: null });
     });
     if (ctx) ctx.desc = parts;
     return parts;
@@ -2912,13 +2923,15 @@
     }
     return '<h2 style="margin-top:18px">Field mapping</h2>' +
       '<div class="m-hint">Each Headway field goes into the Jira field of the same name when the project has one (rich text, text, number, ' +
-      'select, date or labels fields) and the issue type’s screen shows it; anything else stays a titled section of the description. ' +
+      'select, date or labels fields) and the issue type’s screen shows it. Without one, the built-in sections stay in the description; ' +
+      'your own columns are not sent unless you pick Description section. ' +
       'Changing a row sends that field once on the next sync.' + (cat ? '' : ' Test the connection or sync once to list this site’s fields.') + '</div>' +
       '<table class="hol-table jr-fields"><thead><tr><th>Headway field</th><th>In Jira</th></tr></thead><tbody>' +
       JR.mappableFields(st).map(function (hw) {
         var cur = map[hw.key] || 'auto';
         var auto = cat ? JR.autoCandidates(hw, cat)[0] : null;
-        var none = hw.size ? 'not sent' : 'description section';
+        // custom columns were never sent: without a match they still are not
+        var none = hw.size || !RM.SCOPE_BUILTIN_LABELS[hw.key] ? 'not sent' : 'description section';
         var autoLabel = 'Auto — ' + (auto ? esc(auto.name) : cat ? none : 'matched at sync');
         var opts = '<option value="auto"' + (cur === 'auto' ? ' selected' : '') + '>' + autoLabel + '</option>' +
           '<option value="desc"' + (cur === 'desc' ? ' selected' : '') + '>' + (hw.size ? 'Not sent' : 'Description section') + '</option>';
