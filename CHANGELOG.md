@@ -7,6 +7,16 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
+## Unreleased
+
+### New
+
+- **Zoom the whole window** (desktop): ⌘+ / ⌘− / ⌘0 (Ctrl on Windows) make text and graphics bigger or smaller, from 80% to 200%, for large monitors. The level is remembered on this machine across launches; View shows it beside Actual Size.
+
+### Changed
+
+- **Timeline zoom moves to ⌥⌘+ / ⌥⌘−** (Ctrl+Alt on Windows), so ⌘+ / ⌘− can zoom the window. ⌘scroll over the timeline still zooms it.
+
 ## 1.1.2 — 2026-10-07
 
 ### Fixed

@@ -6795,43 +6795,48 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
       ok(state().history.length === hLen, 'and a pass that moves nothing adds no version-history entry');
     });
 }).then(() => {
-  // ⌘+ / ⌘- zoom the Planning timeline (Ctrl on other platforms)
+  // ⌥⌘+ / ⌥⌘− zoom the Planning timeline (Ctrl+Alt on other platforms);
+  // plain ⌘+ / ⌘− / ⌘0 are the whole-app zoom (desktop) or the browser's own
   window.HeadwayApp.ai.setView('planning');
   if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
   // an earlier check can leave a dialog up: Escape closes it
   if (!doc.querySelector('#modalHost').hidden) window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   const wp = () => window.HeadwayApp.ai.ui().weekPx;
-  const zkey = (k, o, target) => {
-    const ev = new window.KeyboardEvent('keydown', Object.assign({ key: k, metaKey: true, bubbles: true, cancelable: true }, o || {}));
+  // with ⌥ held e.key is a symbol (≠, –, ±, —): the handler goes by e.code
+  const zkey = (k, code, o, target) => {
+    const ev = new window.KeyboardEvent('keydown', Object.assign({ key: k, code: code, metaKey: true, altKey: true, bubbles: true, cancelable: true }, o || {}));
     (target || window).dispatchEvent(ev);
     return ev;
   };
   ok(typeof wp() === 'number', 'the UI reports the zoom (weekPx)');
   let w = wp();
-  const evIn = zkey('=');
-  ok(wp() > w, '⌘= zooms the timeline in (' + w + ' → ' + wp() + ')');
+  const evIn = zkey('≠', 'Equal');
+  ok(wp() > w, '⌥⌘= zooms the timeline in (' + w + ' → ' + wp() + ')');
   ok(evIn.defaultPrevented, 'and keeps the browser from page-zooming');
   w = wp();
-  zkey('-');
-  ok(wp() < w, '⌘- zooms out');
-  w = wp(); zkey('+', { shiftKey: true });
-  ok(wp() > w, '⌘+ (⇧⌘=) zooms in');
-  w = wp(); zkey('_', { shiftKey: true });
-  ok(wp() < w, '⌘_ zooms out');
-  w = wp(); zkey('+', { code: 'NumpadAdd' });
+  zkey('–', 'Minus');
+  ok(wp() < w, '⌥⌘- zooms out');
+  w = wp(); zkey('±', 'Equal', { shiftKey: true });
+  ok(wp() > w, '⌥⌘+ (⇧⌥⌘=) zooms in');
+  w = wp(); zkey('—', 'Minus', { shiftKey: true });
+  ok(wp() < w, '⌥⌘_ zooms out');
+  w = wp(); zkey('+', 'NumpadAdd');
   ok(wp() > w, 'numpad + zooms in');
-  w = wp(); zkey('-', { code: 'NumpadSubtract' });
+  w = wp(); zkey('-', 'NumpadSubtract');
   ok(wp() < w, 'numpad - zooms out');
-  w = wp(); zkey('=', { metaKey: false, ctrlKey: true });
-  ok(wp() > w, 'Ctrl+= works too');
-  w = wp(); zkey('-', { metaKey: false, ctrlKey: true });
-  ok(wp() < w, 'Ctrl+- works too');
-  w = wp(); zkey('=', { metaKey: false });
-  ok(wp() === w, 'a bare = does nothing');
+  w = wp(); zkey('=', 'Equal', { metaKey: false, ctrlKey: true });
+  ok(wp() > w, 'Ctrl+Alt+= works too');
+  w = wp(); zkey('-', 'Minus', { metaKey: false, ctrlKey: true });
+  ok(wp() < w, 'Ctrl+Alt+- works too');
+  w = wp(); zkey('≠', 'Equal', { metaKey: false });
+  ok(wp() === w, 'a bare ⌥= does nothing');
+  w = wp();
+  const evPlain = zkey('=', 'Equal', { altKey: false });
+  ok(wp() === w && !evPlain.defaultPrevented, 'browser build: ⌘= leaves the timeline alone and the page zoom to the browser');
   const rf = doc.querySelector('#rowFilter');
   rf.focus();
   w = wp();
-  const evTyping = zkey('=', null, rf);
+  const evTyping = zkey('≠', 'Equal', null, rf);
   ok(wp() === w && !evTyping.defaultPrevented, 'ignored while typing in the filter box');
   rf.blur();
   const ce = doc.createElement('div');
@@ -6839,32 +6844,112 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   doc.body.appendChild(ce);
   ce.focus();
   w = wp();
-  const evCe = zkey('=', null, ce);
+  const evCe = zkey('≠', 'Equal', null, ce);
   ok(doc.activeElement === ce && wp() === w && !evCe.defaultPrevented, 'ignored inside a contenteditable');
   ce.blur(); ce.remove();
   click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
   ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
   w = wp();
-  const evModal = zkey('=');
+  const evModal = zkey('≠', 'Equal');
   ok(wp() === w && !evModal.defaultPrevented, 'ignored while a dialog is open');
   window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   window.HeadwayApp.ai.setView('scoping');
   w = wp();
-  const evSc = zkey('=');
+  const evSc = zkey('≠', 'Equal');
   ok(wp() === w && !evSc.defaultPrevented, 'ignored in Scoping');
   window.HeadwayApp.ai.setView('planning');
   click(doc.querySelector('.menu-btn[data-menu="view"]'));
-  const zin = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom in/.test(b.textContent));
-  const zout = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom out/.test(b.textContent));
-  ok(!!zin && /⌘\+/.test(zin.textContent) && !!zout && /⌘−/.test(zout.textContent), 'the View menu shows ⌘+ / ⌘− beside Zoom in / out');
+  const zin = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom timeline in/.test(b.textContent));
+  const zout = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom timeline out/.test(b.textContent));
+  ok(!!zin && /⌥⌘\+/.test(zin.textContent) && !!zout && /⌥⌘−/.test(zout.textContent), 'the View menu shows ⌥⌘+ / ⌥⌘− beside Zoom timeline in / out');
+  ok(![...doc.querySelectorAll('#popover .menu-list button[data-mi]')].some((b) => /Actual Size/.test(b.textContent)),
+    'browser build: no whole-app zoom items in View');
   doc.querySelector('#popover').hidden = true;
   click(doc.querySelector('.menu-btn[data-menu="file"]'));
   const helpBtn = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Shortcuts & help/.test(b.textContent));
   ok(!!helpBtn, 'File offers Shortcuts & help');
   click(helpBtn);
-  ok(/⌘\+/.test(doc.querySelector('#modalHost').textContent) && /⌘−/.test(doc.querySelector('#modalHost').textContent),
-    'the help dialog mentions ⌘+ / ⌘−');
+  ok(/⌥⌘\+/.test(doc.querySelector('#modalHost').textContent) && /⌥⌘−/.test(doc.querySelector('#modalHost').textContent),
+    'the help dialog mentions ⌥⌘+ / ⌥⌘−');
   window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+}).then(() => {
+  // whole-app zoom (desktop): ⌘+ / ⌘− / ⌘0 go to HeadwayDesktop.zoomStep in
+  // any view. Stubbed after boot — a __TAURI__ present at boot would start
+  // desktop.js's init. Both are read when the key or menu fires.
+  const calls = [];
+  const hadDesktop = window.HeadwayDesktop;
+  window.__TAURI__ = {};
+  window.HeadwayDesktop = { zoomStep: (d) => { calls.push(d); return Promise.resolve(1); }, zoomLevel: () => 1.25 };
+  window.HeadwayApp.ai.setView('planning');
+  if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+  if (!doc.querySelector('#modalHost').hidden) window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  const wp = () => window.HeadwayApp.ai.ui().weekPx;
+  const key = (k, o) => {
+    const ev = new window.KeyboardEvent('keydown', Object.assign({ key: k, metaKey: true, bubbles: true, cancelable: true }, o || {}));
+    window.dispatchEvent(ev);
+    return ev;
+  };
+  let w = wp();
+  const evIn = key('=', { code: 'Equal' });
+  ok(JSON.stringify(calls) === '[1]' && evIn.defaultPrevented, '⌘= zooms the whole app in (zoomStep(1))');
+  ok(wp() === w, 'and leaves the timeline week width alone');
+  calls.length = 0; key('-', { code: 'Minus' });
+  ok(JSON.stringify(calls) === '[-1]', '⌘- zooms the whole app out (zoomStep(-1))');
+  calls.length = 0; key('0', { code: 'Digit0' });
+  ok(JSON.stringify(calls) === '[0]', '⌘0 resets the whole app to 100% (zoomStep(0))');
+  calls.length = 0; key('+', { code: 'Equal', shiftKey: true }); key('_', { code: 'Minus', shiftKey: true });
+  key('+', { code: 'NumpadAdd' }); key('-', { code: 'NumpadSubtract' });
+  ok(JSON.stringify(calls) === '[1,-1,1,-1]', '⇧⌘=, ⇧⌘-, numpad + / - step too');
+  calls.length = 0; key('=', { code: 'Equal', metaKey: false, ctrlKey: true });
+  ok(JSON.stringify(calls) === '[1]', 'Ctrl+= works too');
+  calls.length = 0; w = wp();
+  key('≠', { code: 'Equal', altKey: true });
+  ok(wp() > w && calls.length === 0, '⌥⌘= grows the timeline week width and leaves the app zoom alone');
+  key('–', { code: 'Minus', altKey: true });
+  window.HeadwayApp.ai.setView('scoping');
+  calls.length = 0; key('=', { code: 'Equal' });
+  ok(JSON.stringify(calls) === '[1]', 'the app zoom works on Scoping too');
+  window.HeadwayApp.ai.setView('planning');
+  click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
+  ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
+  calls.length = 0;
+  const evModal = key('=', { code: 'Equal' });
+  ok(calls.length === 0 && !evModal.defaultPrevented, 'no app zoom while a dialog is open');
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  click(doc.querySelector('.menu-btn[data-menu="view"]'));
+  const btns = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')];
+  const find = (re) => btns.find((b) => re.test(b.querySelector('span').textContent));
+  const zi = find(/^Zoom In$/), zo = find(/^Zoom Out$/), as = find(/^Actual Size/);
+  ok(!!zi && /⌘\+/.test(zi.textContent) && !!zo && /⌘−/.test(zo.textContent) && !!as && /⌘0/.test(as.textContent),
+    'desktop: View offers Zoom In ⌘+, Zoom Out ⌘−, Actual Size ⌘0');
+  ok(!!as && /Actual Size \(125%\)/.test(as.textContent), 'Actual Size shows the current level (125%)');
+  const ti = find(/^Zoom timeline in$/), to = find(/^Zoom timeline out$/);
+  ok(!!ti && /⌥⌘\+/.test(ti.textContent) && !!to && /⌥⌘−/.test(to.textContent), 'the timeline items show ⌥⌘+ / ⌥⌘−');
+  calls.length = 0;
+  if (zi) click(zi);
+  click(doc.querySelector('.menu-btn[data-menu="view"]'));
+  const as2 = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Actual Size/.test(b.textContent));
+  if (as2) click(as2);
+  ok(JSON.stringify(calls) === '[1,0]', 'the menu items step the app zoom');
+  doc.querySelector('#popover').hidden = true;
+  // macOS turns these items into native accelerators that call fn directly,
+  // past the key handler: each fn guards itself
+  const viewFn = (re) => (window.HeadwayApp.menuItems('view').find((m) => m && re.test(m.label || '')) || {}).fn;
+  click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
+  ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
+  calls.length = 0; w = wp();
+  [/^Zoom In$/, /^Zoom Out$/, /^Actual Size/, /^Zoom timeline in$/, /^Zoom timeline out$/].forEach((re) => { const f = viewFn(re); if (f) f(); else calls.push('missing ' + re); });
+  ok(calls.length === 0 && wp() === w, 'with a dialog open the zoom menu items do nothing (no zoomStep, week width unchanged)');
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  window.HeadwayApp.ai.setView('scoping');
+  w = wp(); viewFn(/^Zoom timeline in$/)();
+  ok(wp() === w, 'Zoom timeline in does nothing on Scoping');
+  window.HeadwayApp.ai.setView('planning');
+  w = wp(); viewFn(/^Zoom timeline in$/)();
+  ok(wp() > w, 'and works on Planning');
+  viewFn(/^Zoom timeline out$/)();
+  delete window.__TAURI__;
+  if (hadDesktop) window.HeadwayDesktop = hadDesktop; else delete window.HeadwayDesktop;
 }).then(() => {
   // a reload under the wizard is a real reload: no undo back into the old copy
   window.HeadwayApp.ai.commit('local edit', (s) => { s.meta.vision = 'LOCAL'; });

@@ -10482,15 +10482,26 @@
       } },
       state.meta.capacityEnabled ? { icon: 'zap', label: 'Auto timeline: the \u26a1 button on a phase band', disabled: true, fn: function () {} } : null,
       { sep: true },
-      // the keys work on Planning; ⌘scroll over the timeline zooms too
-      { icon: 'zoom-in', label: 'Zoom in', kbd: '⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1.2); } },
-      { icon: 'zoom-out', label: 'Zoom out', kbd: '⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1 / 1.2); } },
+    ].concat(window.__TAURI__ && window.HeadwayDesktop && window.HeadwayDesktop.zoomStep ? [
+      // whole-window zoom (desktop; a browser has its own)
+      { icon: 'zoom-in', label: 'Zoom In', kbd: '⌘+', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(1); } },
+      { icon: 'zoom-out', label: 'Zoom Out', kbd: '⌘−', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(-1); } },
+      { icon: 'scan', label: 'Actual Size (' + Math.round(window.HeadwayDesktop.zoomLevel() * 100) + '%)', kbd: '⌘0',
+        fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(0); } },
+      { sep: true }
+    ] : []).concat([
+      // the zoom items also back native macOS accelerators, which fire even
+      // with a dialog up: each guards itself like the key handler does.
+      // ⌥⌘+ / ⌥⌘− work on Planning; ⌘scroll over the timeline zooms too; the
+      // items act where the zoom cluster shows (Planning, Budgeting)
+      { icon: 'zoom-in', label: 'Zoom timeline in', kbd: '⌥⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1.2); } },
+      { icon: 'zoom-out', label: 'Zoom timeline out', kbd: '⌥⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1 / 1.2); } },
       { icon: 'crosshair', label: 'Scroll to today', fn: goToday },
       { sep: true },
     ].concat(themeMenuItems())
       // macOS lost the native File menu (its actions moved to the app menu) —
       // keep the start page reachable from View there
-      .concat(isMacDesktop ? [{ sep: true }, { icon: 'house', label: 'Start page', fn: showStart }] : []))).filter(Boolean);
+      .concat(isMacDesktop ? [{ sep: true }, { icon: 'house', label: 'Start page', fn: showStart }] : [])))).filter(Boolean);
   }
 
   var openMenuName = null;
@@ -13275,7 +13286,7 @@
       '<b>Sizes in weeks</b> — XS 2d · S 1w · M 2w · L 4w · XL 8w; the risk buffer uses the same scale (panel), shown as one duration<br>' +
       '<b>Rows</b> — drag the left pane to reorder / move phase (auto-order can re-sort by start) · right-click for insert/delete · chips cycle on click<br>' +
       '<b>Links</b> — drag a bar’s edge circles onto another row (left = depends ON it, right = dependency FOR it; Esc cancels) · click an arrow, Delete removes · orange = critical path<br>' +
-      '<b>Timeline</b> — drag empty space to pan · <span class="kbd">⌘+</span> / <span class="kbd">⌘−</span> or <span class="kbd">⌘scroll</span> zoom · click a capacity cell to toggle a holiday week; single dates + sprint numbering (e.g. S1 = Sep 7) in Settings<br>' +
+      '<b>Timeline</b> — drag empty space to pan · <span class="kbd">⌥⌘+</span> / <span class="kbd">⌥⌘−</span> or <span class="kbd">⌘scroll</span> zoom · click a capacity cell to toggle a holiday week; single dates + sprint numbering (e.g. S1 = Sep 7) in Settings<br>' +
       '<b>Availability row</b> — people available per week (fractional when hours dip); flags weeks with too much concurrent work<br>' +
       '<b>Resources panel</b> — bottom, resizable/collapsible; hours per person per week (default = the project full-time week) — click a cell to type, drag to fill; drag the grip to reorder people<br>' +
       '<b>Auto</b> — dependency-ordered, capacity-aware schedule; locked items and those excluded from Auto stay put<br>' +
@@ -14584,11 +14595,19 @@
       return;
     }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-    // ⌘+ / ⌘- (Ctrl on other platforms, numpad too) zoom the Planning
-    // timeline instead of the page; never while a dialog is open
-    if (mod && !e.altKey && view === 'planning' && modalHost.hidden) {
-      var zIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
-      var zOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
+    // ⌘+ / ⌘− / ⌘0 (Ctrl on other platforms, numpad too) zoom the whole
+    // desktop window, in any view; a browser keeps its own page zoom.
+    // ⌥⌘+ / ⌥⌘− zoom the Planning timeline — with ⌥ held e.key is a
+    // symbol, so go by e.code. Never while a dialog is open.
+    if (mod && !e.altKey && window.__TAURI__ && window.HeadwayDesktop && modalHost.hidden) {
+      var aIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
+      var aOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
+      var aReset = e.key === '0' || e.code === 'Numpad0';
+      if (aIn || aOut || aReset) { e.preventDefault(); window.HeadwayDesktop.zoomStep(aIn ? 1 : aOut ? -1 : 0); return; }
+    }
+    if (mod && e.altKey && view === 'planning' && modalHost.hidden) {
+      var zIn = e.code === 'Equal' || e.code === 'NumpadAdd';
+      var zOut = e.code === 'Minus' || e.code === 'NumpadSubtract';
       if (zIn || zOut) { e.preventDefault(); zoomBy(zIn ? 1.2 : 1 / 1.2); return; }
     }
     if (mod && e.key.toLowerCase() === 'a' && (view === 'planning' || view === 'scoping')) {
