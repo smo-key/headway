@@ -260,6 +260,30 @@
     return null;
   }
 
+  // ------------------------------------------------------------ workstream scope
+  // cfg.workstreams: null (every workstream) or the names a sync covers
+  JR.wsOf = function (state, it) { return it.workstream || RM.defaultWsName(state); };
+  // the document's workstreams in display order, the default one last
+  JR.wsOptions = function (state) {
+    var out = [], dn = RM.defaultWsName(state);
+    function add(w) { if (w && w !== dn && out.indexOf(w) === -1) out.push(w); }
+    (state.wsOrder || []).forEach(add);
+    (state.items || []).forEach(function (it) { add(it.workstream); });
+    out.push(dn);
+    return out;
+  };
+  // a saved filter minus names gone from the document; nothing left = all
+  JR.normWsFilter = function (state, list) {
+    if (!Array.isArray(list)) return null;
+    var opts = JR.wsOptions(state);
+    var out = list.filter(function (w, i) { return opts.indexOf(w) !== -1 && list.indexOf(w) === i; });
+    return out.length ? out : null;
+  };
+  JR.inScope = function (state, cfg, it) {
+    var ws = cfg && cfg.workstreams;
+    return !Array.isArray(ws) || ws.indexOf(JR.wsOf(state, it)) !== -1;
+  };
+
   // ------------------------------------------------------------ plan
   // info: discover() output ({ remote, types, startField, accounts, board,
   // notes }); an object with only `remote` is fine for tests.
@@ -279,7 +303,7 @@
     Object.keys(state.epicJira || {}).forEach(function (e) { if (state.epicJira[e]) epicKey[e] = state.epicJira[e]; });
     var work = state.items.filter(function (it) {
       if (it.milestone) { plan.milestones.push({ id: it.id, num: it.num, title: it.feature, key: it.jiraKey || '' }); return false; }
-      return true;
+      return JR.inScope(state, cfg, it);
     });
     if (cfg.pushEpics) {
       var seen = {};
@@ -365,12 +389,22 @@
     // have keys once creates land (resolved in apply); milestones excluded
     var workId = {};
     work.forEach(function (it) { workId[it.id] = true; });
+    // a blocker outside the chosen workstreams links by the key it already
+    // has; without one the link waits, and the preview says so
+    function skipped(num, depNum, depItem) {
+      plan.notes.push('#' + num + ' is blocked by #' + depNum + ' (' + JR.wsOf(state, depItem) + '), not synced yet — link skipped');
+    }
     work.forEach(function (it) {
       it.deps.forEach(function (d) {
         // deps hold item ids (a legacy number resolves by num)
         var dep = RM.itemById(state, d) || RM.itemByNum(state, +d);
-        if (!dep || !workId[dep.id]) return;
-        plan.links.push({ blockerNum: dep.num, blockerId: dep.id, blockedNum: it.num, blockedId: it.id });
+        if (!dep || dep.milestone) return;
+        var link = { blockerNum: dep.num, blockerId: dep.id, blockedNum: it.num, blockedId: it.id };
+        if (!workId[dep.id]) {
+          if (!dep.jiraKey) { skipped(it.num, dep.num, dep); return; }
+          link.blockerKey = dep.jiraKey;
+        }
+        plan.links.push(link);
       });
     });
     // story -> story dependencies become the same Blocks link, as long as
@@ -380,12 +414,17 @@
         it.stories.forEach(function (st) {
           var res = RM.resolveStoryDeps(state, st);
           res.deps.forEach(function (ref) {
-            if (!workId[ref.it.id]) return;
-            plan.links.push({
+            if (ref.it.milestone) return;
+            var link = {
               story: true,
               blockerNum: ref.st.num, blockerId: ref.st.id, blockerTitle: ref.st.title,
               blockedNum: st.num, blockedId: st.id, blockedTitle: st.title
-            });
+            };
+            if (!workId[ref.it.id]) {
+              if (!ref.st.jiraKey) { skipped(st.num, ref.st.num, ref.it); return; }
+              link.blockerKey = ref.st.jiraKey;
+            }
+            plan.links.push(link);
           });
         });
       });
@@ -408,11 +447,12 @@
     };
     return plan;
   };
-  // the keys a plan wants to look at in Jira (milestones excluded)
+  // the keys a plan wants to look at in Jira (milestones and items outside
+  // the chosen workstreams excluded)
   JR.keysOf = function (state, cfg) {
     var keys = [];
     state.items.forEach(function (it) {
-      if (it.milestone) return;
+      if (it.milestone || !JR.inScope(state, cfg, it)) return;
       if (it.jiraKey) keys.push(it.jiraKey);
       if (cfg.pushStories) it.stories.forEach(function (st) { if (st.jiraKey) keys.push(st.jiraKey); });
     });
@@ -422,7 +462,7 @@
   JR.peopleOf = function (state, cfg) {
     var seen = {}, out = [];
     state.items.forEach(function (it) {
-      if (it.milestone) return;
+      if (it.milestone || !JR.inScope(state, cfg, it)) return;
       var l = assigneeLabel(state, it);
       if (l && !seen[l]) { seen[l] = true; out.push(l); }
       if (cfg.pushStories) it.stories.forEach(function (st) {
@@ -787,7 +827,9 @@
         // ones that already had a key (ids never collide across the two)
         plan.stories.forEach(function (s2) { if (s2.key) keyOf[s2.id] = s2.key; });
         plan.updates.forEach(function (u) { if (u.kind === 'story') keyOf[u.id] = u.key; });
-        var links = plan.links.filter(function (l) { return keyOf[l.blockerId] && keyOf[l.blockedId]; });
+        // a blocker outside the synced workstreams carries its own key
+        function blockerOf(l) { return keyOf[l.blockerId] || l.blockerKey; }
+        var links = plan.links.filter(function (l) { return blockerOf(l) && keyOf[l.blockedId]; });
         var i = 0;
         return links.reduce(function (p, l) {
           return p.then(function () {
@@ -795,11 +837,11 @@
             progress('Linking ' + i + ' of ' + links.length + '…');
             return client.post('/rest/api/3/issueLink', {
               type: { name: 'Blocks' },
-              outwardIssue: { key: keyOf[l.blockerId] },
+              outwardIssue: { key: blockerOf(l) },
               inwardIssue: { key: keyOf[l.blockedId] }
             }).then(function () { result.linked += 1; }, function (err) {
               // an already-present link is fine; anything else is reported
-              if (!/already|exist/i.test(errText(err))) result.errors.push('Link ' + keyOf[l.blockerId] + ' → ' + keyOf[l.blockedId] + ': ' + errText(err));
+              if (!/already|exist/i.test(errText(err))) result.errors.push('Link ' + blockerOf(l) + ' → ' + keyOf[l.blockedId] + ': ' + errText(err));
             });
           });
         }, Promise.resolve());
@@ -935,8 +977,10 @@
 
   // ------------------------------------------------------------ status
   // what a sync would look at, compacted — equal fingerprints mean nothing
-  // sync-relevant changed since the last run
-  JR.fingerprint = function (state) {
+  // sync-relevant changed since the last run. ws (cfg.workstreams) limits it
+  // to the items a filtered sync covers; without it every item counts.
+  JR.fingerprint = function (state, ws) {
+    var scope = { workstreams: ws };
     var parts = [];
     // deps are stored by item id; hash their numbers (the display form, and
     // what v1.0.13 stored) so fingerprints recorded before the move to ids
@@ -948,7 +992,7 @@
       }).join(',');
     }
     (state.items || []).forEach(function (it) {
-      if (it.milestone) return;
+      if (it.milestone || !JR.inScope(state, scope, it)) return;
       parts.push([it.num, it.jiraKey || '', it.feature, RM.htmlToText(it.description || ''), it.epic || '', it.workstream || '',
         it.size || '', it.priority || '', it.deadline || '', it.startDay, it.durDays, it.done ? 1 : 0, it.phaseId,
         depNums(it), (it.assignees || []).join(','), RM.htmlToText(it.enables || ''), RM.htmlToText(it.outOfScope || ''),

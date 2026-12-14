@@ -155,6 +155,63 @@ var ps1 = plan.stories.filter(function (s) { return s.id === 's1'; })[0];
 eq(ps1.fields.issuetype.name, 'Sub-task', 'a Subtask story is created as Sub-task');
 ok(ps1.nest === true, 'subtask stories nest');
 
+console.log('— workstream filter');
+var wsState = RM.normalizeState({
+  meta: { title: 'W', timelineStart: '2026-07-27', numWeeks: 20, jira: { project: 'HW', pushStories: true } },
+  phases: [{ id: 'p1', name: 'P' }],
+  epicJira: { Shared: 'HW-2' },
+  items: [
+    { id: 'a', num: 1, phaseId: 'p1', feature: 'A', workstream: 'Data', epic: 'Shared', deps: ['e', 'f'], startDay: 0, durDays: 5,
+      stories: [{ id: 'sa', num: 11, title: 'sa', deps: [14, 15] }] },
+    { id: 'd', num: 2, phaseId: 'p1', feature: 'D', workstream: 'Data', jiraKey: 'HW-31', startDay: 5, durDays: 5, stories: [] },
+    { id: 'e', num: 3, phaseId: 'p1', feature: 'E', workstream: 'Web', epic: 'Shared', jiraKey: 'HW-40', startDay: 20, durDays: 10,
+      stories: [{ id: 'se', num: 14, title: 'se', jiraKey: 'HW-41' }] },
+    { id: 'f', num: 4, phaseId: 'p1', feature: 'F', workstream: 'Web', stories: [{ id: 'sf', num: 15, title: 'sf' }] },
+    { id: 'g', num: 6, phaseId: 'p1', feature: 'G', stories: [] }
+  ]
+});
+var wsCfg = JR.cfgOf(wsState, {});
+wsCfg.workstreams = ['Data'];
+var wsRemote = { 'HW-31': { summary: 'D', done: false }, 'HW-40': { summary: 'E', done: true, status: 'Done' }, 'HW-41': { summary: 'se', done: false } };
+var wsPlan = JR.plan(wsState, wsCfg, { remote: wsRemote });
+var wsIds = wsPlan.features.concat(wsPlan.updates).filter(function (x) { return x.kind === 'feature'; }).map(function (x) { return x.id; }).sort();
+eq(wsIds, ['a', 'd'], 'plan with workstreams [Data]: only Data features are created or updated');
+ok(!wsPlan.features.concat(wsPlan.updates, wsPlan.stories, wsPlan.pulls, wsPlan.transitions, wsPlan.missing).some(function (x) {
+  return ['e', 'f', 'g', 'se', 'sf'].indexOf(x.id) !== -1 || ['e', 'f', 'g'].indexOf(x.itemId) !== -1;
+}), 'no plan entry for out-of-scope items or their stories');
+ok(wsPlan.links.some(function (l) { return !l.story && l.blockerId === 'e' && l.blockedId === 'a' && l.blockerKey === 'HW-40'; }),
+  'out-of-scope blocker with key links');
+ok(!wsPlan.links.some(function (l) { return l.blockerId === 'f'; }), 'out-of-scope blocker without key is not linked');
+ok(wsPlan.notes.some(function (n) { return n.indexOf('#4') !== -1 && n.indexOf('not synced yet') !== -1; }), 'out-of-scope blocker without key is noted');
+ok(wsPlan.links.some(function (l) { return l.story && l.blockerId === 'se' && l.blockedId === 'sa' && l.blockerKey === 'HW-41'; }),
+  'an out-of-scope story blocker with a key links');
+ok(!wsPlan.links.some(function (l) { return l.blockerId === 'sf'; }) &&
+  wsPlan.notes.some(function (n) { return n.indexOf('#15') !== -1 && n.indexOf('not synced yet') !== -1; }), 'an out-of-scope story blocker without a key is noted');
+var sharedUpd = wsPlan.updates.filter(function (u) { return u.kind === 'epic' && u.title === 'Shared'; })[0];
+ok(JR.epicSpan(wsState, 'Shared').end > RM.fmtISO(RM.spanEndDate(wsState.meta, 0, 5)), 'setup: e extends the Shared epic past a');
+eq(sharedUpd && sharedUpd.fields.duedate, JR.epicSpan(wsState, 'Shared').end, 'epic dates cover whole plan');
+ok(!wsPlan.pulls.some(function (p) { return p.id === 'e'; }), 'pulls only in scope');
+var dfCfg = JR.cfgOf(wsState, {}); dfCfg.workstreams = [RM.defaultWsName(wsState)];
+eq(wsState.items.filter(function (it) { return JR.inScope(wsState, dfCfg, it); }).map(function (it) { return it.id; }), ['g'], 'default workstream: only g in scope');
+eq(JR.plan(wsState, dfCfg, { remote: wsRemote }).features.map(function (x) { return x.id; }), ['g'], 'default workstream: the plan creates only g');
+eq(JR.wsOf(wsState, wsState.items[4]), RM.defaultWsName(wsState), 'wsOf an item without a workstream is the default');
+eq(JR.wsOptions(wsState), ['Data', 'Web', RM.defaultWsName(wsState)], 'wsOptions lists workstreams in order, the default last');
+eq(JR.normWsFilter(wsState, ['Data', 'Gone']), ['Data'], 'normWsFilter drops names no longer in the document');
+eq(JR.normWsFilter(wsState, ['Gone']), null, 'normWsFilter falls back to all when nothing valid is left');
+eq(JR.normWsFilter(wsState, null), null, 'normWsFilter of null is all');
+ok(JR.keysOf(wsState, wsCfg).indexOf('HW-40') === -1 && JR.keysOf(wsState, wsCfg).indexOf('HW-31') !== -1, 'keysOf is scoped to the filter');
+ok(JR.keysOf(wsState, JR.cfgOf(wsState, {})).indexOf('HW-40') !== -1, 'keysOf without a filter keeps every key');
+var pplState = RM.clone(wsState);
+pplState.team = [{ id: 'm1', name: 'Ann' }, { id: 'm2', name: 'Ben' }];
+pplState.items[0].assignees = ['m1']; pplState.items[2].assignees = ['m2'];
+eq(JR.peopleOf(pplState, wsCfg), ['Ann'], 'peopleOf is scoped to the filter');
+eq(JR.fingerprint(wsState), JR.fingerprint(wsState, null), 'fingerprint compat: no scope equals null scope');
+var wsE = RM.clone(wsState); wsE.items[2].feature = 'E renamed';
+ok(JR.fingerprint(wsE) !== JR.fingerprint(wsState), 'a change to e changes the unscoped fingerprint');
+eq(JR.fingerprint(wsE, ['Data']), JR.fingerprint(wsState, ['Data']), '…but not the [Data] fingerprint');
+var wsA = RM.clone(wsState); wsA.items[0].feature = 'A renamed';
+ok(JR.fingerprint(wsA, ['Data']) !== JR.fingerprint(wsState, ['Data']), 'a change to a changes the [Data] fingerprint');
+
 console.log('— apply');
 var calls = [];
 var nextKey = 100;
@@ -518,6 +575,22 @@ JR.apply(plan, client, null).then(function (result) {
     ok(!!JR.autoDue(doc), 'a new change makes it due again');
     JR.fetchImpl = null;
     delete globalThis.HeadwayApp;
+  });
+}).then(function () {
+  console.log('— apply: out-of-scope blocker key');
+  var lcalls = [];
+  var lclient = {
+    get: function () { return Promise.resolve({}); },
+    post: function (p, b) {
+      lcalls.push([p, b]);
+      if (p === '/rest/api/3/issue/bulk') return Promise.resolve({ issues: b.issueUpdates.map(function (u, i) { return { key: 'NEW-' + i }; }), errors: [] });
+      return Promise.resolve({});
+    },
+    put: function () { return Promise.resolve(null); }
+  };
+  return JR.apply(JR.plan(wsState, wsCfg, { remote: wsRemote }), lclient, null).then(function () {
+    var outs = lcalls.filter(function (c) { return c[0] === '/rest/api/3/issueLink'; }).map(function (c) { return c[1].outwardIssue.key; });
+    ok(outs.indexOf('HW-40') !== -1 && outs.indexOf('HW-41') !== -1, 'apply links to an out-of-scope blocker by its existing key');
   });
 }).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
