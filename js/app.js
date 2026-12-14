@@ -4399,10 +4399,15 @@
     return RM.sprintNumForWeek(meta, Math.max(0, Math.min(meta.numWeeks - 1, Math.ceil(end / SPW()) - 1)));
   }
   // stories of one feature that belong to sprint `num` (null = unscheduled):
-  // a story's own timeline decides when it has one, else it follows the feature
+  // a story's own timeline decides when it has one. Without one, story level
+  // lists it under Unscheduled whatever the feature's schedule (it isn't
+  // planned into a sprint yet); feature level's points totals still let it
+  // ride with its feature's row (`featIn`: the feature lists in `num`)
   function sprStoriesOf(it, num, featIn) {
+    var storyLvl = sprLevel === 'story';
     return (it.stories || []).filter(function (st) {
       if (sprHasOwn(st)) return num != null && sprFirstNum(st) === num;
+      if (storyLvl) return num == null;
       return num == null ? it.startDay == null : featIn;
     });
   }
@@ -4824,13 +4829,9 @@
     var cx = e.clientX, cy = e.clientY;
     if (row.dataset.spst) {
       var sid = row.dataset.spst;
-      var stX = storyById(itX, sid);
       openContextMenu(cx, cy, [
         sprRenameEntry(row),
         { icon: 'calendar-range', label: 'Move to sprint…', fn: function () { openContextMenu(cx, cy, moveStorySprintMenu(cid, sid)); } },
-        stX && sprHasOwn(stX) ? { icon: 'corner-down-right', label: 'With feature', fn: function () {
-          commit('story with feature', function (s) { RM.moveStoryToSprint(s, cid, sid, null, sid); });
-        } } : null,
         state.team.length ? { icon: 'users', label: 'Assign…', fn: function () { openContextMenu(cx, cy, storyAssignMenuItems(cid, sid), ASSIGN_DD); } } : null,
         moveStoryFeatureEntry(cx, cy, cid, sid),
         flagMenuEntries(cid, sid)[0], flagMenuEntries(cid, sid)[1] || null, noAutoEntry(cid, sid),
@@ -4919,8 +4920,11 @@
     var num = sprSecNum(t.sec), moved = t.sec !== d.fromSec;
     if (d.stId) {
       if (!moved && !t.beforeStId) { render(); return; }
+      // story level lists a story by its own schedule only (none: Unscheduled),
+      // so the target section is always right: a sprint schedules it there,
+      // Unscheduled clears it, and a same-section drop keeps that state
       commit(moved ? 'move story to sprint' : 'reorder story', function (s) {
-        RM.moveStoryToSprint(s, d.id, d.stId, moved ? num : sprHasOwn(storyById(RM.itemById(s, d.id) || {}, d.stId)) ? num : null, t.beforeStId);
+        RM.moveStoryToSprint(s, d.id, d.stId, num, t.beforeStId);
       });
       return;
     }
@@ -8418,7 +8422,7 @@
       commit('unschedule', function (s) { RM.moveItemToSprint(s, itemId, null, null); });
     } }]);
   }
-  // story variant: a sprint gives the story its own timeline; "With feature" drops it
+  // story variant: a sprint gives the story its own timeline; "Unscheduled" drops it
   // "Move to feature…": every other feature, searchable by title; the story
   // lands at the end of the target's story list and the selection follows
   function moveStoryToFeature(itemId, stId, toItemId) {
@@ -8454,8 +8458,8 @@
       return { label: esc(sprintLabel(n)), checked: cur === n, fn: function () {
         commit('move story to sprint', function (s) { RM.moveStoryToSprint(s, itemId, stId, n, stId); });
       } };
-    }).concat([{ sep: true }, { icon: 'corner-down-right', label: 'With feature', checked: cur == null, fn: function () {
-      commit('story with feature', function (s) { RM.moveStoryToSprint(s, itemId, stId, null, stId); });
+    }).concat([{ sep: true }, { icon: 'inbox', label: 'Unscheduled', checked: cur == null, fn: function () {
+      commit('unschedule story', function (s) { RM.moveStoryToSprint(s, itemId, stId, null, stId); });
     } }]);
   }
   function setEpicMenu(itemId, withNew) {
