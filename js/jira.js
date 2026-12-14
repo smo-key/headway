@@ -142,6 +142,17 @@
     var r = info && info.types && info.types.byKey && info.types.byKey[key];
     return r ? r.name : RM.jiraTypeName(state, key);
   }
+  // a linked issue whose current Jira type (r: fetchRemote record) is not
+  // the one its Headway type maps to now: fills e with from/to and returns
+  // it, else null. Needs the remote type and the resolved target's id.
+  function retypeOf(info, state, obj, kind, r, e) {
+    if (!r || !r.type) return null;
+    var key = RM.typeOf(state, obj, kind).key;
+    var t = info.types && info.types.byKey && info.types.byKey[key];
+    if (!t || !t.id || lc(t.name) === lc(r.type)) return null;
+    e.from = r.type; e.to = t.name; e.toId = t.id; e.toSubtask = !!t.subtask; e.fromSubtask = !!r.subtask;
+    return e;
+  }
   function isSubtask(info, state, st) {
     var key = RM.typeOf(state, st, 'story').key;
     var r = info && info.types && info.types.byKey && info.types.byKey[key];
@@ -297,7 +308,7 @@
     var remote = bare ? info : (info.remote || {});
     if (bare) info = { remote: remote };
     var meta = state.meta;
-    var plan = { epics: [], features: [], stories: [], updates: [], links: [], storyLinks: [], pulls: [], transitions: [], missing: [], milestones: [],
+    var plan = { epics: [], features: [], stories: [], updates: [], links: [], storyLinks: [], pulls: [], transitions: [], missing: [], milestones: [], retypes: [],
       sprints: null, notes: (info.notes || []).slice() };
     // stories nest under their feature only as sub-tasks; any other type
     // sits beside the feature (same level) and is tied to it with a link
@@ -346,6 +357,8 @@
         var uf = {}; Object.keys(fields).forEach(function (k) { if (k !== 'project' && k !== 'issuetype') uf[k] = fields[k]; });
         entry.key = it.jiraKey; entry.fields = uf;
         plan.updates.push(entry);
+        var rt = retypeOf(info, state, it, 'feature', remote[it.jiraKey], { kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature, parentKey: null });
+        if (rt) plan.retypes.push(rt);
         // done is sticky in both directions: Jira's Done comes back to
         // Headway; Headway's Done moves the Jira issue to a done status
         var r = remote[it.jiraKey];
@@ -368,6 +381,9 @@
             var suf = {}; Object.keys(sf).forEach(function (k) { if (k !== 'project' && k !== 'issuetype') suf[k] = sf[k]; });
             se.key = st.jiraKey; se.fields = suf;
             plan.updates.push(se);
+            var srt = retypeOf(info, state, st, 'story', remote[st.jiraKey],
+              { kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, parentKey: it.jiraKey || null });
+            if (srt) plan.retypes.push(srt);
             var sr = remote[st.jiraKey];
             if (sr && sr.done && !st.done) plan.pulls.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, done: true, status: sr.status });
             if (sr && !sr.done && st.done) plan.transitions.push({ kind: 'story', id: st.id, key: st.jiraKey, title: st.title });
@@ -444,7 +460,7 @@
     plan.counts = {
       create: plan.epics.length + plan.features.length + plan.stories.length,
       update: plan.updates.length, link: plan.links.length, pull: plan.pulls.length, missing: plan.missing.length,
-      done: plan.transitions.length,
+      done: plan.transitions.length, retype: plan.retypes.length,
       sprintsCreate: plan.sprints ? plan.sprints.create.length : 0,
       sprintAssign: plan.sprints ? plan.sprints.assign.length : 0
     };
@@ -532,7 +548,8 @@
   };
 
   // ------------------------------------------------------------ discover
-  // { KEY: { summary, done, status } | null (not found) } — one GET per key,
+  // { KEY: { summary, done, status, type, typeId, subtask } | null (not
+  // found) } — one GET per key,
   // a few in flight; a bad key must not sink the whole sync
   JR.fetchRemote = function (client, keys, onProgress) {
     var out = {}, i = 0, done = 0;
@@ -540,10 +557,12 @@
     function next() {
       if (i >= uniq.length) return Promise.resolve();
       var key = uniq[i++];
-      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status').then(function (iss) {
+      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype').then(function (iss) {
         var st = iss && iss.fields && iss.fields.status;
+        var ty = iss && iss.fields && iss.fields.issuetype;
         out[key] = { summary: iss && iss.fields ? iss.fields.summary : '',
-          done: !!(st && st.statusCategory && st.statusCategory.key === 'done'), status: st ? st.name : '' };
+          done: !!(st && st.statusCategory && st.statusCategory.key === 'done'), status: st ? st.name : '',
+          type: ty ? ty.name || '' : '', typeId: ty ? ty.id || null : null, subtask: !!(ty && ty.subtask) };
       }, function (err) {
         if (err && err.status === 404) out[key] = null; else throw err;
       }).then(function () {
@@ -557,7 +576,7 @@
     return Promise.all(lanes).then(function () { return out; });
   };
   // the project's issue types resolved per Headway type key:
-  // { byKey: { key: { name, subtask } }, known, notes }
+  // { byKey: { key: { name, subtask, id } }, known, notes }
   JR.resolveTypes = function (issueTypes, state) {
     var list = Array.isArray(issueTypes) ? issueTypes : [];
     function byName(n) { return n ? list.filter(function (t) { return lc(t.name) === lc(n); })[0] : null; }
@@ -574,6 +593,7 @@
         if (hit) out.notes.push('Type “' + want + '” (' + t.label + ') is not in the project; using “' + hit.name + '”');
       }
       out.byKey[t.key] = { name: hit ? hit.name : want, subtask: !!(hit && hit.subtask) };
+      if (hit && hit.id != null) out.byKey[t.key].id = String(hit.id);
     });
     return out;
   };
@@ -757,8 +777,41 @@
       });
     }, Promise.resolve()).then(function () { return made; });
   }
+  // Jira Cloud's bulk move (async, needs the "Make bulk changes" global
+  // permission): the only way across the sub-task boundary, and the fallback
+  // when a plain type edit is refused. Jira infers field/status defaults.
+  JR.MOVE_POLL_MS = 1000;
+  JR.MOVE_TIMEOUT_MS = 60000;
+  function wait(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+  function bulkMove(client, r, parentKey) {
+    var target = r.key.replace(/-\d+$/, '') + ',' + r.toId + (r.toSubtask ? ',' + parentKey : '');
+    var map = {};
+    map[target] = { inferClassificationDefaults: true, inferFieldDefaults: true, inferStatusDefaults: true,
+      inferSubtaskTypeDefault: true, issueIdsOrKeys: [r.key] };
+    var until = Date.now() + JR.MOVE_TIMEOUT_MS;
+    return client.post('/rest/api/3/bulk/issues/move', { sendBulkNotification: false, targetToSourcesMapping: map }).then(function (res) {
+      var id = res && res.taskId;
+      if (!id) throw new Error('Jira did not start the move');
+      function poll() {
+        return client.get('/rest/api/3/bulk/queue/' + encodeURIComponent(id)).then(function (q) {
+          var st = q && q.status;
+          if (st === 'COMPLETE') {
+            var failed = q.failedAccessibleIssues || {}, msgs = [];
+            Object.keys(failed).forEach(function (k) { msgs = msgs.concat(failed[k] || []); });
+            if (msgs.length || Object.keys(failed).length) throw new Error(msgs.join('; ') || 'Jira could not move the issue');
+            if (q.invalidOrInaccessibleIssueCount) throw new Error('the issue is invalid or not accessible to this login');
+            return;
+          }
+          if (st === 'FAILED' || st === 'DEAD' || st === 'CANCELLED') throw new Error('the move task ended ' + st);
+          if (Date.now() >= until) throw new Error('the move did not finish within ' + Math.round(JR.MOVE_TIMEOUT_MS / 1000) + 's');
+          return wait(JR.MOVE_POLL_MS).then(poll);
+        });
+      }
+      return poll();
+    });
+  }
   JR.apply = function (plan, client, onProgress) {
-    var result = { epicKeys: {}, itemKeys: {}, storyKeys: {}, created: 0, updated: 0, linked: 0, storyLinked: 0, transitioned: 0,
+    var result = { epicKeys: {}, itemKeys: {}, storyKeys: {}, created: 0, updated: 0, retyped: 0, linked: 0, storyLinked: 0, transitioned: 0,
       sprintsCreated: 0, sprintAssigned: 0, sprintIds: {}, errors: [], droppedFields: [] };
     var progress = onProgress || function () {};
     var dropped = {};
@@ -791,10 +844,33 @@
         Object.keys(dropped).forEach(function (f) { dropField(plan.stories, f); dropField(plan.updates, f); });
         return bulkCreate(client, ready, 'stories', result, progress, dropped);
       })
-      // 3. stories, then updates one by one
+      // 3. stories, then type changes (before the updates, so those carry
+      //    fields valid for the new type), then updates one by one
       .then(function (n) {
         result.created += n;
         plan.stories.forEach(function (s) { if (s.key) result.storyKeys[s.id] = s.key; });
+        var retypes = plan.retypes || [], i = 0;
+        return retypes.reduce(function (p, r) {
+          return p.then(function () {
+            i += 1;
+            progress('Changing type ' + i + ' of ' + retypes.length + '…');
+            // a story's parent may be a feature created a moment ago
+            var parentKey = r.parentKey || (r.itemId && result.itemKeys[r.itemId]) || null;
+            var move;
+            if (r.fromSubtask !== r.toSubtask) {
+              move = r.toSubtask && !parentKey ? Promise.reject(new Error('no parent issue to move it under'))
+                : bulkMove(client, r, parentKey);
+            } else {
+              move = client.put('/rest/api/3/issue/' + encodeURIComponent(r.key), { fields: { issuetype: { id: r.toId } } })
+                .then(null, function () { return bulkMove(client, r, parentKey); });
+            }
+            return move.then(function () { result.retyped += 1; }, function (err) {
+              result.errors.push(r.key + ' ' + r.title + ': could not change type ' + r.from + ' → ' + r.to + ': ' + errText(err));
+            });
+          });
+        }, Promise.resolve());
+      })
+      .then(function () {
         Object.keys(dropped).forEach(function (f) { dropField(plan.updates, f); });
         var i = 0;
         function put(u, retry) {
@@ -1198,6 +1274,7 @@
       });
       if (!opts.quiet || result.errors.length) {
         A.toast('Jira sync: ' + result.created + ' created, ' + result.updated + ' updated' +
+          (result.retyped ? ', ' + result.retyped + ' issue type' + (result.retyped === 1 ? '' : 's') + ' changed' : '') +
           (result.linked ? ', ' + result.linked + ' linked' : '') +
           (result.sprintAssigned ? ', ' + result.sprintAssigned + ' placed in sprints' : '') +
           (result.transitioned ? ', ' + result.transitioned + ' marked done in Jira' : '') +
@@ -1304,13 +1381,14 @@
       body = '<ul class="jr-plan">' +
         line(r.created, 'issue' + (r.created === 1 ? '' : 's') + ' created') +
         line(r.updated, 'issue' + (r.updated === 1 ? '' : 's') + ' updated') +
+        line(r.retyped, 'issue type' + (r.retyped === 1 ? '' : 's') + ' changed') +
         line(r.linked, 'link' + (r.linked === 1 ? '' : 's') + ' added') +
         line(r.sprintsCreated, 'sprint' + (r.sprintsCreated === 1 ? '' : 's') + ' created') +
         line(r.sprintAssigned, 'issue' + (r.sprintAssigned === 1 ? '' : 's') + ' placed in sprints') +
         line(r.transitioned, 'issue' + (r.transitioned === 1 ? '' : 's') + ' marked done in Jira') +
         line(lr.plan.pulls.length, 'Done flag' + (lr.plan.pulls.length === 1 ? '' : 's') + ' read back') +
         '</ul>' + list('Problems', r.errors);
-      if (!r.created && !r.updated && !r.linked && !r.sprintAssigned && !r.transitioned && !lr.plan.pulls.length && !r.errors.length) body = '<div class="m-hint">Nothing changed.</div>';
+      if (!r.created && !r.updated && !r.retyped && !r.linked && !r.sprintAssigned && !r.transitioned && !lr.plan.pulls.length && !r.errors.length) body = '<div class="m-hint">Nothing changed.</div>';
     }
     A.openModal('<div class="modal" style="width:520px">' +
       '<div class="m-head"><h2>Last Jira sync</h2><button class="p-close" data-m="x"><i data-lucide="x"></i></button></div>' +
@@ -1561,12 +1639,13 @@
       }
       function showPlan() {
         var c = plan.counts;
-        if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done) { body.innerHTML = '<div class="m-hint">Nothing to sync.</div>' + list('Notes', plan.notes); return; }
+        if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done && !c.retype) { body.innerHTML = '<div class="m-hint">Nothing to sync.</div>' + list('Notes', plan.notes); return; }
         body.innerHTML = '<ul class="jr-plan">' +
           line(plan.epics.length, esc(RM.levelLabel(state, 'epic', plan.epics.length !== 1).toLowerCase()) + ' to create in ' + esc(cfg.project)) +
           line(plan.features.length, esc(RM.levelLabel(state, 'feature', plan.features.length !== 1).toLowerCase()) + ' to create') +
           line(plan.stories.length, esc(RM.levelLabel(state, 'story', plan.stories.length !== 1).toLowerCase()) + ' to create') +
           line(c.update, 'linked issue' + (c.update === 1 ? '' : 's') + ' to update') +
+          line(c.retype, 'issue type' + (c.retype === 1 ? '' : 's') + ' to change') +
           line(c.link, 'dependency link' + (c.link === 1 ? '' : 's') + ' to add') +
           line(c.sprintsCreate, 'sprint' + (c.sprintsCreate === 1 ? '' : 's') + ' to create on ' + esc(plan.sprints ? plan.sprints.boardName : '')) +
           line(c.sprintAssign, 'issue' + (c.sprintAssign === 1 ? '' : 's') + ' to place in sprints') +
@@ -1581,6 +1660,7 @@
           'Apply runs in the background; the sync button in the toolbar shows progress and the result.</div>' +
           list('People not found in Jira (left unassigned)', plan.people.unresolved) +
           list('Notes', plan.notes) +
+          list('Issue types to change', plan.retypes.map(function (r) { return r.key + ' ' + r.title + ': ' + r.from + ' → ' + r.to; })) +
           list('Done state from Jira', plan.pulls.map(function (p) { return p.key + ' ' + p.title + ' → ' + (p.done ? 'done' : 'not done') + ' (' + p.status + ')'; })) +
           list('Keys not found in Jira (left alone)', plan.missing.map(function (m) { return m.key + ' ' + m.title; })) +
           list('Milestones already in Jira (never updated — delete them there if unwanted)', plan.milestones.filter(function (m) { return m.key; }).map(function (m) { return m.key + ' ' + m.title; }));
