@@ -143,7 +143,7 @@ eq(plan.sprints.create, [{ num: 2, name: 'Sprint 2', start: '2026-08-10', end: '
 eq(plan.sprints.assign.map(function (a) { return a.ref.kind + ':' + a.ref.id + '→' + a.num + (a.sprintId ? '#' + a.sprintId : ''); }),
   ['feature:a→1#501', 'story:s2→1#501', 'feature:b→2', 'feature:d→1#501'],
   'scheduled features are placed; sub-task stories follow their parent; the Bug story (not a subtask) is placed by its feature’s day; the milestone is skipped');
-eq(plan.counts, { create: 4, update: 4, link: 2, pull: 1, missing: 1, done: 2, sprintsCreate: 1, sprintAssign: 4 }, 'counts summarise the plan');
+eq(plan.counts, { create: 4, update: 4, link: 2, pull: 1, missing: 1, done: 2, retype: 0, sprintsCreate: 1, sprintAssign: 4 }, 'counts summarise the plan');
 eq(JR.keysOf(state, cfg), ['HW-20', 'HW-10', 'HW-99', 'HW-30'], 'keysOf lists every linked key except milestones');
 var planNoBoard = JR.plan(state, cfg, { remote: info.remote, types: info.types, startField: null, accounts: {}, board: null });
 eq(planNoBoard.sprints, null, 'no board, no sprint work');
@@ -591,6 +591,103 @@ JR.apply(plan, client, null).then(function (result) {
   return JR.apply(JR.plan(wsState, wsCfg, { remote: wsRemote }), lclient, null).then(function () {
     var outs = lcalls.filter(function (c) { return c[0] === '/rest/api/3/issueLink'; }).map(function (c) { return c[1].outwardIssue.key; });
     ok(outs.indexOf('HW-40') !== -1 && outs.indexOf('HW-41') !== -1, 'apply links to an out-of-scope blocker by its existing key');
+  });
+}).then(function () {
+  console.log('— retype on resync');
+  var rtState = RM.normalizeState({
+    meta: { title: 'R', timelineStart: '2026-07-27', numWeeks: 20,
+      itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Story' },
+        { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Sub-task' }],
+      hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story'] }] },
+      jira: { project: 'HW', pushStories: true } },
+    phases: [{ id: 'p1', name: 'P' }],
+    items: [{ id: 'b', num: 1, phaseId: 'p1', feature: 'Beta', workstream: 'Data', type: 'feature', jiraKey: 'HW-10',
+      stories: [{ id: 'x', num: 2, title: 'Ex', type: 'story', jiraKey: 'HW-11' }] }]
+  });
+  var rtCfg = JR.cfgOf(rtState, {});
+  var rtTypes = JR.resolveTypes([{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' },
+    { id: '12', name: 'Sub-task', subtask: true }], rtState);
+  eq(rtTypes.byKey.feature.id, '10', 'resolveTypes keeps the resolved type id');
+  function rtInfo(r10, r11) {
+    return { remote: { 'HW-10': r10, 'HW-11': r11 || { summary: 'Ex', done: false, type: 'Sub-task', typeId: '12', subtask: true } },
+      types: rtTypes, startField: null, accounts: {}, board: null, notes: [] };
+  }
+  var asTask = { summary: 'Beta', done: false, type: 'Task', typeId: '11', subtask: false };
+  var rp = JR.plan(rtState, rtCfg, rtInfo(asTask));
+  eq(rp.retypes.map(function (r) { return { key: r.key, from: r.from, to: r.to }; }), [{ key: 'HW-10', from: 'Task', to: 'Story' }], 'retype planned when the mapped type differs');
+  eq(rp.retypes[0] && [rp.retypes[0].kind, rp.retypes[0].toId, rp.retypes[0].toSubtask, rp.retypes[0].fromSubtask, rp.retypes[0].parentKey], ['feature', '10', false, false, null], 'retype carries ids and sub-task flags');
+  eq(rp.counts.retype, 1, 'counts.retype');
+  eq(JR.plan(rtState, rtCfg, rtInfo({ summary: 'Beta', done: false, type: 'story', typeId: '10', subtask: false })).retypes, [], 'same type, different case → no retype');
+  eq(JR.plan(rtState, rtCfg, rtInfo({ summary: 'Beta', done: false }, { summary: 'Ex', done: false })).retypes, [], 'remote without type info (older fetch) → no retype');
+  var outCfg = JR.cfgOf(rtState, {}); outCfg.workstreams = ['Web'];
+  eq(JR.plan(rtState, outCfg, rtInfo(asTask)).retypes, [], 'out of filter → no retype');
+
+  JR.MOVE_POLL_MS = 0;
+  function rtClient(opts) {
+    var calls = [], polls = 0;
+    return { calls: calls,
+      get: function (p) {
+        calls.push(['GET', p]);
+        if (p.indexOf('/rest/api/3/bulk/queue/') === 0) { polls += 1; return Promise.resolve(polls < 2 ? { status: 'RUNNING' } : (opts.queue || { status: 'COMPLETE' })); }
+        return Promise.resolve({});
+      },
+      post: function (p, b) {
+        calls.push(['POST', p, b]);
+        if (p === '/rest/api/3/bulk/issues/move') return Promise.resolve({ taskId: 'T1' });
+        return Promise.resolve({});
+      },
+      put: function (p, b) {
+        calls.push(['PUT', p, b]);
+        if (opts.rejectTypePut && b.fields.issuetype) { var e = new Error('cannot change type'); e.status = 400; return Promise.reject(e); }
+        return Promise.resolve(null);
+      } };
+  }
+  var fetched = [];
+  var fclient = { get: function (p) {
+    fetched.push(p);
+    return Promise.resolve({ fields: { summary: 'Beta', status: { name: 'To Do', statusCategory: { key: 'new' } }, issuetype: { id: '11', name: 'Task', subtask: false } } });
+  } };
+  var c1 = rtClient({});
+  return JR.fetchRemote(fclient, ['HW-10']).then(function (remote) {
+    ok(/fields=summary,status,issuetype$/.test(fetched[0]), 'fetchRemote asks for the issue type');
+    eq([remote['HW-10'].type, remote['HW-10'].typeId, remote['HW-10'].subtask], ['Task', '11', false], 'fetchRemote stores type, typeId, subtask');
+    return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c1, null);
+  }).then(function (res) {
+    var puts = c1.calls.filter(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-10'; });
+    eq(puts[0] && puts[0][2], { fields: { issuetype: { id: '10' } } }, 'apply standard↔standard: the type PUT goes first');
+    ok(puts.length === 2 && !puts[1][2].fields.issuetype, '…then the field update');
+    eq(res.retyped, 1, 'result.retyped');
+    ok(!c1.calls.some(function (c) { return c[1] === '/rest/api/3/bulk/issues/move'; }), 'no bulk move when the edit works');
+    var c2 = rtClient({ rejectTypePut: true });
+    return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c2, null).then(function (res2) {
+      var mv = c2.calls.filter(function (c) { return c[1] === '/rest/api/3/bulk/issues/move'; });
+      eq(mv.length, 1, 'apply falls back to bulk move');
+      eq(mv[0] && mv[0][2], { sendBulkNotification: false, targetToSourcesMapping: { 'HW,10': { inferClassificationDefaults: true, inferFieldDefaults: true,
+        inferStatusDefaults: true, inferSubtaskTypeDefault: true, issueIdsOrKeys: ['HW-10'] } } }, 'bulk move body');
+      eq(c2.calls.filter(function (c) { return c[1] === '/rest/api/3/bulk/queue/T1'; }).length, 2, 'queue polled until COMPLETE');
+      eq(res2.retyped, 1, 'bulk move counts as retyped');
+      eq(res2.errors, [], 'no errors on a completed move');
+      var c3 = rtClient({});
+      var flatStory = { summary: 'Ex', done: false, type: 'Story', typeId: '10', subtask: false };
+      return JR.apply(JR.plan(rtState, rtCfg, rtInfo({ summary: 'Beta', done: false, type: 'Story', typeId: '10', subtask: false }, flatStory)), c3, null).then(function (res3) {
+        ok(!c3.calls.some(function (c) { return c[0] === 'PUT' && c[2].fields.issuetype; }), 'sub-task boundary: no type PUT');
+        var mv3 = c3.calls.filter(function (c) { return c[1] === '/rest/api/3/bulk/issues/move'; });
+        eq(mv3.length === 1 && Object.keys(mv3[0][2].targetToSourcesMapping), ['HW,12,HW-10'], 'sub-task boundary goes straight to bulk move, with the parent key');
+        eq(mv3.length === 1 && mv3[0][2].targetToSourcesMapping['HW,12,HW-10'].issueIdsOrKeys, ['HW-11'], '…moving the story');
+        eq(res3.retyped, 1, 'sub-task move counted');
+        var c4 = rtClient({ rejectTypePut: true, queue: { status: 'COMPLETE', failedAccessibleIssues: { '10010': ['Not allowed'] }, invalidOrInaccessibleIssueCount: 0 } });
+        return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c4, null).then(function (res4) {
+          eq(res4.retyped, 0, 'failed bulk move is not counted');
+          ok(res4.errors.some(function (e) { return e.indexOf('HW-10 Beta: could not change type Task → Story: ') === 0 && /Not allowed/.test(e); }), 'failed bulk move is an error line');
+          ok(c4.calls.some(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-10' && !c[2].fields.issuetype; }) && res4.updated === 2, 'sync continues with the updates');
+          var c5 = rtClient({ rejectTypePut: true, queue: { status: 'FAILED' } });
+          return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c5, null).then(function (res5) {
+            ok(res5.errors.some(function (e) { return /could not change type Task → Story: .*FAILED/.test(e); }), 'a FAILED task is an error line');
+            JR.MOVE_POLL_MS = 1000;
+          });
+        });
+      });
+    });
   });
 }).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
