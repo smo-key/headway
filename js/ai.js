@@ -807,7 +807,7 @@
       var preview = {
         project: cfg.project, dryRun: dryRun, counts: plan.counts,
         create: { epics: plan.epics.map(function (e) { return e.name; }), features: plan.features.map(function (f) { return '#' + f.num + ' ' + f.title; }), stories: plan.stories.map(function (st) { return st.title; }) },
-        update: plan.updates.map(function (u) { return u.key + ' ' + u.title; }),
+        update: plan.updates.filter(function (u) { return u.changed; }).map(function (u) { return u.key + ' ' + u.title; }),
         retype: plan.retypes.map(function (r) { return r.key + ' ' + r.title + ': ' + r.from + ' → ' + r.to; }),
         readBack: plan.pulls.map(function (pl) { return pl.key + ' ' + pl.title + ' → ' + (pl.done ? 'done' : 'not done') + ' (' + pl.status + ')'; }),
         missingInJira: plan.missing.map(function (x) { return x.key + ' ' + x.title; })
@@ -817,7 +817,7 @@
       if (plan.notes && plan.notes.length) preview.notes = plan.notes;
       if (plan.people && plan.people.unresolved.length) preview.peopleNotInJira = plan.people.unresolved;
       if (plan.sprints) preview.sprints = { create: plan.sprints.create.map(function (sp) { return sp.name; }), place: plan.sprints.assign.length };
-      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.retype) { preview.nothingToSync = true; return preview; }
+      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done && !c.retype) { preview.nothingToSync = true; return preview; }
       return JR.apply(plan, client).then(function (result) {
         A.ai.commit('jira sync', function (s) {
           JR.applyToState(s, plan, result, info);

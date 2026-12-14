@@ -539,12 +539,16 @@ JR.apply(plan, client, null).then(function (result) {
   // The value moved deliberately with the ADF description format (spec §4:
   // every document resyncs once): 7a60a53b:122 is that same v1.0.13 string
   // plus the "\nadf1" format token (117 + 5), so deps still hash by number.
+  // It moved once more in the same release (Task 7) so a type change retypes:
+  // 82ac68d6:201 adds each item's and story's type (3 × "feature"+sep,
+  // "story"+sep: +30) and the type mapping line
+  // "\nepic=Epic,feature=Story,story=Sub-task,task=Task" (+49).
   var v113 = RM.normalizeState({ meta: { title: 'T', timelineStart: '2026-07-27', numWeeks: 20 }, phases: [{ id: 'p1', name: 'P' }],
     items: [{ id: 'a', num: 1, phaseId: 'p1', feature: 'Alpha', jiraKey: 'HW-1', startDay: 0, durDays: 5 },
       { id: 'b', num: 2, phaseId: 'p1', feature: 'Beta', jiraKey: 'HW-2', deps: [1], stories: [{ id: 's1', num: 3, title: 'one', jiraKey: 'HW-3' }] },
       { id: 'c', num: 4, phaseId: 'p1', feature: 'Gamma', deps: [2, 1] }] });
   eq(v113.items[2].deps, ['b', 'a'], 'setup: the v1.0.13 deps migrated to ids');
-  eq(JR.fingerprint(v113), '7a60a53b:122', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 format token)');
+  eq(JR.fingerprint(v113), '82ac68d6:201', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 token, types and type mapping)');
   eq(JR.status(state).kind, 'off', 'no credentials on this machine reads as off');
   JR.hasCreds = function () { return true; };
   eq(JR.status(state).kind, 'never', 'credentials + project but no sync yet');
@@ -836,6 +840,186 @@ JR.apply(plan, client, null).then(function (result) {
     if (n.content) walk(n.content);
   })(fixtures);
   eq(empties, 0, 'no ADF text node is empty');
+}).then(function () {
+  console.log('— last-sent record (spec §5)');
+  var lsState = RM.normalizeState({
+    meta: { title: 'L', timelineStart: '2026-07-27', numWeeks: 20, weeksPerSprint: 2, sprintAnchor: '2026-07-27', sprintAnchorNum: 1,
+      jira: { project: 'HW', pushStories: true, site: 'https://x.atlassian.net' } },
+    phases: [{ id: 'p1', name: 'P' }],
+    epicJira: { Ep: 'HW-1' },
+    items: [{ id: 'b', num: 1, phaseId: 'p1', feature: 'Beta', workstream: 'Data', size: 'M', epic: 'Ep', jiraKey: 'HW-10',
+      startDay: 0, durDays: 5, stories: [] }]
+  });
+  var lsCfg = JR.cfgOf(lsState, {});
+  var lsProj = [{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' }, { id: '13', name: 'Bug' },
+    { id: '12', name: 'Sub-task', subtask: true }];
+  function lsInfo(st, remote10) {
+    return { remote: { 'HW-1': { summary: 'Ep', done: false, type: 'Epic', typeId: '1', subtask: false },
+      'HW-10': remote10 || { summary: 'Beta', done: false, type: 'Story', typeId: '10', subtask: false } },
+      types: JR.resolveTypes(lsProj, st), startField: 'customfield_10015', accounts: {}, notes: [],
+      board: { id: 7, name: 'B', sprints: [{ id: 501, name: 'Sprint 1', startDate: '2026-07-27T09:00:00.000Z', endDate: '2026-08-09T17:00:00.000Z' },
+        { id: 502, name: 'Sprint 2', startDate: '2026-08-10T09:00:00.000Z', endDate: '2026-08-23T17:00:00.000Z' }] } };
+  }
+  function lsClient(opts) {
+    opts = opts || {};
+    var calls = [], nk = 900;
+    return { calls: calls,
+      get: function (p) { calls.push(['GET', p]); return Promise.resolve({}); },
+      post: function (p, b) {
+        calls.push(['POST', p, b]);
+        if (p === '/rest/api/3/issue/bulk') return Promise.resolve({ issues: b.issueUpdates.map(function () { return { key: 'HW-' + (nk++) }; }), errors: [] });
+        if (opts.failSprint && /\/sprint\/\d+\/issue$/.test(p)) { var se = new Error('sprint refused'); se.status = 400; return Promise.reject(se); }
+        return Promise.resolve({});
+      },
+      put: function (p, b) {
+        calls.push(['PUT', p, b]);
+        if (opts.failPut && p === '/rest/api/3/issue/' + opts.failPut && !b.fields.issuetype) { var e = new Error('bad request'); e.status = 400; return Promise.reject(e); }
+        if (opts.failType && b.fields.issuetype) { var te = new Error('no'); te.status = 400; return Promise.reject(te); }
+        return Promise.resolve(null);
+      } };
+  }
+  function upd(p, key) { return p.updates.filter(function (u) { return u.key === key; })[0]; }
+  function synced(st, plan, result) { var s = RM.clone(st); JR.applyToState(s, plan, result, null); return s; }
+
+  eq(JR.hash('abc'), JR.hash('abc'), 'JR.hash is deterministic');
+  ok(/^[0-9a-f]{8}$/.test(JR.hash('abc')) && JR.hash('abc') !== JR.hash('abd'), 'JR.hash is 8 hex digits and sensitive to its input');
+
+  var p0 = JR.plan(lsState, lsCfg, lsInfo(lsState));
+  var u0 = upd(p0, 'HW-10');
+  ok(u0 && u0.fields.summary === 'Beta' && u0.fields.description && u0.fields.duedate && u0.fields.customfield_10015 && u0.fields.parent,
+    'no record → full update (every field, as today)');
+  ok(u0 && !('labels' in u0.fields), 'labels never travel as a field on an update');
+  eq(u0 && u0.labelOps, { add: ['ws-data', 'phase-p', 'size-m'], remove: [] }, 'no record → labelOps.add is every label');
+  eq(u0 && [u0.record.type, u0.record.sprint, u0.record.f.summary], ['Story', 1, JR.hash(JSON.stringify('Beta'))], 'the update carries the record to store');
+  ok(!!upd(p0, 'HW-1'), 'no record → the epic dates are sent');
+  var c0 = lsClient();
+  return JR.apply(p0, c0, null).then(function (r0) {
+    var put10 = c0.calls.filter(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-10'; })[0];
+    eq(put10 && put10[2].update, { labels: [{ add: 'ws-data' }, { add: 'phase-p' }, { add: 'size-m' }] }, 'labels go as update ops');
+    ok(r0.sent && r0.sent['HW-10'] && r0.sent['HW-1'], 'result.sent holds every issue that was fully updated');
+    eq(r0.sent['HW-10'], u0.record, 'the stored record is the planned one when everything succeeded');
+    var s1 = synced(lsState, p0, r0);
+    eq(s1.meta.jira.sent['HW-10'].labels, ['ws-data', 'phase-p', 'size-m'], 'applyToState writes meta.jira.sent');
+    eq(JR.fingerprint(s1), JR.fingerprint(lsState), 'fingerprint unchanged by meta.jira.sent');
+
+    var p1 = JR.plan(s1, lsCfg, lsInfo(s1));
+    ok(!upd(p1, 'HW-10'), 'record matches → no update entry');
+    ok(!upd(p1, 'HW-1'), 'epic date update skipped when unchanged');
+    eq([p1.counts.update, p1.counts.retype, p1.counts.sprintAssign], [0, 0, 0], 'record matches → nothing counted');
+
+    var s2 = RM.clone(s1); RM.itemById(s2, 'b').feature = 'Beta 2';
+    var u2 = upd(JR.plan(s2, lsCfg, lsInfo(s2)), 'HW-10');
+    eq(u2 && u2.fields, { summary: 'Beta 2' }, 'only the changed field is sent');
+    eq(u2 && u2.labelOps, { add: [], remove: [] }, '…and no label ops');
+
+    var p3 = JR.plan(s1, lsCfg, lsInfo(s1, { summary: 'Edited in Jira', done: false, type: 'Story', typeId: '10', subtask: false }));
+    ok(!upd(p3, 'HW-10'), 'Jira-only edits survive: no update when Headway is unchanged');
+
+    var s4 = RM.clone(s1); RM.itemById(s4, 'b').size = 'L';
+    var p4 = JR.plan(s4, lsCfg, lsInfo(s4));
+    var u4 = upd(p4, 'HW-10');
+    eq(u4 && [u4.fields, u4.labelOps], [{}, { add: ['size-l'], remove: ['size-m'] }], 'labels as ops: the difference from the last-sent labels');
+    var c4 = lsClient();
+    return JR.apply(p4, c4, null).then(function (r4) {
+      var put = c4.calls.filter(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-10'; })[0];
+      eq(put && put[2].update, { labels: [{ add: 'size-l' }, { remove: 'size-m' }] }, 'the PUT body carries update.labels');
+      ok(put && !('labels' in put[2].fields), '…and no fields.labels');
+      eq(r4.sent['HW-10'].labels, ['ws-data', 'phase-p', 'size-l'], 'the new label set is recorded');
+
+      ok(!p1.sprints.assign.some(function (a) { return a.ref.id === 'b'; }), 'sprint unchanged → no move');
+      var s5 = RM.clone(s1); RM.itemById(s5, 'b').startDay = 12;
+      var p5 = JR.plan(s5, lsCfg, lsInfo(s5));
+      eq(p5.sprints.assign.filter(function (a) { return a.ref.id === 'b'; }).map(function (a) { return a.num + '#' + a.sprintId; }), ['2#502'], 'sprint changed → move');
+      ok(!!upd(p5, 'HW-1'), 'epic dates changed → the epic is updated');
+      return JR.apply(p5, lsClient({ failSprint: true }), null).then(function (r5) {
+        ok(r5.sent['HW-10'] && r5.sent['HW-10'].sprint === 1, 'a failed sprint move keeps the recorded sprint');
+        ok(r5.sent['HW-10'].f.duedate === upd(p5, 'HW-10').record.f.duedate, '…while the fields that went through are recorded');
+        return JR.apply(JR.plan(s5, lsCfg, lsInfo(s5)), lsClient(), null);
+      }).then(function (r5b) {
+        eq(r5b.sent['HW-10'].sprint, 2, 'a successful move records the new sprint');
+      });
+    }).then(function () {
+      var jiraTask = { summary: 'Beta', done: false, type: 'Task', typeId: '11', subtask: false };
+      eq(JR.plan(s1, lsCfg, lsInfo(s1, jiraTask)).retypes, [], 'retype only when the mapping changed: a type changed by hand in Jira survives');
+      var s6 = RM.clone(s1);
+      RM.itemTypes(s6).forEach(function (t) { if (t.key === 'feature') t.jira = 'Bug'; });
+      ok(JR.fingerprint(s6) !== JR.fingerprint(s1), 'a type-mapping change alters the fingerprint');
+      var s6b = RM.clone(s1); RM.itemById(s6b, 'b').type = 'task';
+      ok(JR.fingerprint(s6b) !== JR.fingerprint(s1), 'an item type change alters the fingerprint');
+      var p6 = JR.plan(s6, lsCfg, lsInfo(s6, jiraTask));
+      eq(p6.retypes.map(function (r) { return r.key + ':' + r.from + '→' + r.to; }), ['HW-10:Task→Bug'], 'mapping changed → retype');
+      eq(p6.counts.update, 0, 'a retype alone is not a field update');
+      ok(!!upd(p6, 'HW-10'), '…but the issue keeps an entry so the new type is recorded');
+      var c6 = lsClient();
+      return JR.apply(p6, c6, null).then(function (r6) {
+        eq(c6.calls.filter(function (c) { return c[0] === 'PUT'; }).map(function (c) { return c[2]; }), [{ fields: { issuetype: { id: '13' } } }],
+          'only the type PUT goes out (no empty field update)');
+        eq(r6.sent['HW-10'].type, 'Bug', 'the new type is recorded');
+        eq(r6.updated, 0, 'nothing counted as updated');
+        return JR.apply(JR.plan(s6, lsCfg, lsInfo(s6, jiraTask)), lsClient({ failType: true }), null);
+      }).then(function (r6b) {
+        eq(r6b.sent['HW-10'] && r6b.sent['HW-10'].type, 'Story', 'a failed retype keeps the recorded type');
+      });
+    }).then(function () {
+      var s7 = RM.clone(s1); RM.itemById(s7, 'b').feature = 'Beta 7';
+      var p7 = JR.plan(s7, lsCfg, lsInfo(s7));
+      return JR.apply(p7, lsClient({ failPut: 'HW-10' }), null).then(function (r7) {
+        ok(!('HW-10' in r7.sent), 'failed PUT not recorded');
+        ok(r7.errors.some(function (e) { return /^HW-10 /.test(e); }), '…and reported');
+        var s7b = synced(s7, p7, r7);
+        eq(s7b.meta.jira.sent['HW-10'], s1.meta.jira.sent['HW-10'], 'the old record stays');
+        eq(upd(JR.plan(s7b, lsCfg, lsInfo(s7b)), 'HW-10').fields, { summary: 'Beta 7' }, 'the next plan still sends the change');
+      });
+    }).then(function () {
+      var s8 = RM.clone(s1);
+      s8.items.push({ id: 'n', num: 2, phaseId: 'p1', feature: 'New one', workstream: 'Data', epic: 'Ep', startDay: 0, durDays: 5, stories: [], deps: ['b'] });
+      s8 = RM.normalizeState(s8);
+      var p8 = JR.plan(s8, lsCfg, lsInfo(s8));
+      ok(!upd(p8, 'HW-10'), 'setup: the unchanged blocker has no update entry');
+      var c8 = lsClient();
+      return JR.apply(p8, c8, null).then(function (r8) {
+        var nkey = r8.itemKeys.n;
+        ok(!!nkey, 'setup: the new feature was created');
+        ok(c8.calls.some(function (c) { return c[1] === '/rest/api/3/issueLink' && c[2].outwardIssue.key === 'HW-10' && c[2].inwardIssue.key === nkey; }),
+          'a linked issue with nothing to update still resolves as a link end');
+        var s8b = synced(s8, p8, r8);
+        var rec = s8b.meta.jira.sent[nkey];
+        eq(rec && rec.f.summary, JR.hash(JSON.stringify('New one')), 'creates are recorded');
+        ok(rec && !('project' in rec.f) && !('issuetype' in rec.f) && !('labels' in rec.f), '…without project, type or labels among the fields');
+        eq(rec && [rec.type, rec.sprint, rec.labels], ['Story', 1, ['ws-data', 'phase-p']], '…with the type, sprint and labels sent');
+        var p8b = JR.plan(s8b, lsCfg, lsInfo(s8b));
+        ok(!upd(p8b, nkey) && !p8b.sprints.assign.length, 'a created issue is not updated or moved on the next sync');
+      });
+    }).then(function () {
+      // auto-sync: a due retype with no field change is not "nothing to do"
+      var s9 = RM.clone(s1);
+      s9.meta.jira.lastSync = '2026-12-01T00:00:00Z';
+      s9.meta.jira.syncedHash = JR.fingerprint(s9);
+      RM.itemTypes(s9).forEach(function (t) { if (t.key === 'feature') t.jira = 'Bug'; });
+      var doc = s9, puts = [];
+      globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return RM.clone(doc); },
+        commit: function (label, fn) { var s = RM.clone(doc); fn(s); doc = s; } }, toast: function () {} };
+      JR.fetchImpl = function (url, opts) {
+        var path = url.replace('https://x.atlassian.net', '');
+        function reply(status, body) { return Promise.resolve({ ok: status < 300, status: status, text: function () { return Promise.resolve(body == null ? '' : JSON.stringify(body)); } }); }
+        if (/^\/rest\/api\/3\/project\//.test(path)) return reply(200, { issueTypes: lsProj });
+        if (path === '/rest/api/3/field') return reply(200, [{ id: 'customfield_10015', name: 'Start date', schema: { type: 'date' } }]);
+        if (/\/rest\/agile\/1.0\/board\?/.test(path)) return reply(200, { values: [] });
+        if (opts.method === 'GET' && /\/issue\/HW-10\?/.test(path)) return reply(200, { fields: { summary: 'Beta', status: { name: 'To Do', statusCategory: { key: 'new' } }, issuetype: { id: '10', name: 'Story' } } });
+        if (opts.method === 'GET' && /\/issue\/HW-1\?/.test(path)) return reply(200, { fields: { summary: 'Ep', status: { name: 'To Do', statusCategory: { key: 'new' } }, issuetype: { id: '1', name: 'Epic' } } });
+        if (opts.method === 'PUT') { puts.push([path, JSON.parse(opts.body)]); return reply(204, null); }
+        return reply(200, {});
+      };
+      ok(!!JR.autoDue(doc), 'setup: the mapping change makes auto-sync due');
+      return JR.autoTick().then(function (ran) {
+        ok(ran === true, 'the tick ran');
+        eq(puts, [['/rest/api/3/issue/HW-10', { fields: { issuetype: { id: '13' } } }]], 'auto-sync retypes even with no field to update');
+        eq(doc.meta.jira.sent['HW-10'].type, 'Bug', 'the retype is recorded');
+        JR.fetchImpl = null;
+        delete globalThis.HeadwayApp;
+      });
+    });
+  });
 }).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
