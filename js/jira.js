@@ -496,11 +496,18 @@
     // what Headway last sent per Jira key; an issue without a record gets
     // everything once (the first sync after records began)
     var sentAll = (meta.jira && meta.jira.sent) || {};
+    // a key's record, only while it belongs to the same item (owner
+    // 'feature:<id>', 'story:<id>', 'epic:<name>'); a key relinked to
+    // another item is sent in full
+    function recOf(key, owner) {
+      var r = key ? sentAll[key] : null;
+      return r && r.owner === owner ? r : null;
+    }
     // fills an update entry from every field Headway has for it now:
     // fields = those whose hash moved, labelOps = the difference from the
     // last-sent labels, record = what to store once the update went through
     function gate(entry, all, labels, type, sprint) {
-      var prev = sentAll[entry.key] || null;
+      var prev = recOf(entry.key, entry.owner);
       var f = fieldHashes(all), was = (prev && prev.labels) || [];
       entry.fields = {};
       Object.keys(f).forEach(function (k) { if (!prev || !prev.f || prev.f[k] !== f[k]) entry.fields[k] = all[k]; });
@@ -508,7 +515,7 @@
         add: labels.filter(function (l) { return was.indexOf(l) === -1; }),
         remove: was.filter(function (l) { return labels.indexOf(l) === -1; })
       };
-      entry.record = { f: f, labels: labels.slice(), type: type, sprint: sprint };
+      entry.record = { owner: entry.owner, f: f, labels: labels.slice(), type: type, sprint: sprint };
       entry.prev = prev;
       entry.changed = !!(Object.keys(entry.fields).length || entry.labelOps.add.length || entry.labelOps.remove.length);
       return entry;
@@ -532,7 +539,7 @@
         if (!it.epic || epicKey[it.epic] || seen[it.epic]) return;
         seen[it.epic] = true;
         var epf = JR.epicFields(it.epic, cfg, info, state);
-        plan.epics.push({ name: it.epic, fields: epf, record: { type: epf.issuetype.name, sprint: null } });
+        plan.epics.push({ name: it.epic, fields: epf, record: { owner: 'epic:' + it.epic, sprint: null } });
       });
     }
     // epics already in Jira get their rolled-up dates refreshed
@@ -542,7 +549,7 @@
       if (!span) return;
       var ef = { duedate: span.end };
       if (info.startField) ef[info.startField] = span.start;
-      var eu = gate({ kind: 'epic', id: 'epic:' + name, title: name, key: epicKey[name] }, ef, [], typeName(info, state, name, 'epic'), null);
+      var eu = gate({ kind: 'epic', id: 'epic:' + name, owner: 'epic:' + name, title: name, key: epicKey[name] }, ef, [], typeName(info, state, name, 'epic'), null);
       if (eu.changed) plan.updates.push(eu);
     });
     var sprintsOn = !!(cfg.sprints && info.board && RM.sprintsEnabled(meta));
@@ -571,9 +578,9 @@
     work.forEach(function (it) {
       var parent = it.epic ? (epicKey[it.epic] || null) : null;
       var fields = JR.featureFields(state, it, cfg, parent, info);
-      var entry = { id: it.id, num: it.num, title: it.feature, epic: it.epic || '', fields: fields, kind: 'feature' };
+      var entry = { id: it.id, num: it.num, title: it.feature, epic: it.epic || '', fields: fields, kind: 'feature', owner: 'feature:' + it.id };
       if (it.jiraKey && remote[it.jiraKey] === null) { plan.missing.push({ kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature }); return; }
-      var prev = it.jiraKey ? sentAll[it.jiraKey] || null : null;
+      var prev = recOf(it.jiraKey, entry.owner);
       var fday = sched(it) ? it.startDay : null;
       var moves = placeInSprint({ kind: 'feature', id: it.id }, fday, prev);
       if (it.jiraKey) {
@@ -592,7 +599,7 @@
         if (r && r.done && !it.done) plan.pulls.push({ kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature, done: true, status: r.status });
         if (r && !r.done && it.done) plan.transitions.push({ kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature });
       } else {
-        entry.record = { type: fields.issuetype.name, sprint: sprintRec(fday, null) };
+        entry.record = { owner: entry.owner, sprint: sprintRec(fday, null) };
         plan.features.push(entry);
         if (it.done) plan.transitions.push({ kind: 'feature', id: it.id, key: null, title: it.feature });
       }
@@ -601,10 +608,10 @@
           var nest = isSubtask(info, state, st);
           if (!nest) anyFlat = true;
           var sf = JR.storyFields(state, it, st, cfg, nest ? (it.jiraKey || null) : null, info);
-          var se = { id: st.id, itemId: it.id, title: st.title, fields: sf, kind: 'story', nest: nest };
+          var se = { id: st.id, itemId: it.id, title: st.title, fields: sf, kind: 'story', owner: 'story:' + st.id, nest: nest };
           if (!nest) plan.storyLinks.push({ storyId: st.id, itemId: it.id });
           if (st.jiraKey && remote[st.jiraKey] === null) { plan.missing.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title }); return; }
-          var sprev = st.jiraKey ? sentAll[st.jiraKey] || null : null;
+          var sprev = recOf(st.jiraKey, se.owner);
           // sub-tasks follow their parent's sprint in Jira; other story
           // types are placed by their own start, else the feature's
           var sday = nest ? null : (st.startDay != null && st.durDays > 0 ? st.startDay : (sched(it) ? it.startDay : null));
@@ -621,7 +628,7 @@
             if (sr && sr.done && !st.done) plan.pulls.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, done: true, status: sr.status });
             if (sr && !sr.done && st.done) plan.transitions.push({ kind: 'story', id: st.id, key: st.jiraKey, title: st.title });
           } else {
-            se.record = { type: sf.issuetype.name, sprint: sprintRec(sday, null) };
+            se.record = { owner: se.owner, sprint: sprintRec(sday, null) };
             plan.stories.push(se);
             if (st.done) plan.transitions.push({ kind: 'story', id: st.id, key: null, title: st.title });
           }
@@ -951,10 +958,17 @@
     if (!errObj || typeof errObj !== 'object' || Array.isArray(errObj)) return false;
     return Object.keys(errObj).some(function (k) { return /^parent/i.test(k) && /parent/i.test(errText(errObj[k])); });
   }
+  // the fields an issue was created or updated with, as they went (later
+  // drops for other issues must not rewrite what this one took)
+  function shallow(o) {
+    var out = {};
+    Object.keys(o).forEach(function (k) { out[k] = o[k]; });
+    return out;
+  }
   function dropField(entries, field) {
     entries.forEach(function (e) {
       delete e.fields[field];
-      if (field === 'labels' && e.labelOps) e.labelOps = { add: [], remove: [] };
+      if (field === 'labels' && e.labelOps) { e.labelOps = { add: [], remove: [] }; e.labelsDropped = true; }
     });
   }
   // POST /issue/bulk keeps input order: issues[] carry the keys, errors[]
@@ -993,7 +1007,7 @@
           batch.forEach(function (e, idx) {
             if (failed[idx]) return;
             var iss = issues[ii++];
-            if (iss && iss.key) { e.key = iss.key; made += 1; }
+            if (iss && iss.key) { e.key = iss.key; e.sentFields = shallow(e.fields); made += 1; }
             else result.errors.push((e.title || e.name) + ': no key returned');
           });
           var bf = Object.keys(badFields);
@@ -1047,7 +1061,7 @@
     var progress = onProgress || function () {};
     var dropped = {};
     // what went through, per key, for the last-sent records
-    var putOk = {}, retypeFailed = {}, placed = {};
+    var sentOk = {}, retypeFailed = {}, placed = {};
     return Promise.resolve()
       // 1. epics
       .then(function () { return bulkCreate(client, plan.epics, 'epics', result, progress, dropped); })
@@ -1110,12 +1124,15 @@
         function put(u, retry) {
           var ops = u.labelOps ? u.labelOps.add.map(function (l) { return { add: l }; })
             .concat(u.labelOps.remove.map(function (l) { return { remove: l }; })) : [];
+          // what this issue takes if the PUT goes through: the fields as sent,
+          // and the labels unless Jira refused them (then the old ones stand)
+          var took = { fields: shallow(u.fields), labels: u.labelsDropped ? ((u.prev && u.prev.labels) || []) : u.record.labels.slice() };
           // only a type change or sprint move to record: nothing to send
-          if (!Object.keys(u.fields).length && !ops.length) { putOk[u.key] = true; return Promise.resolve(); }
-          var body = { fields: u.fields };
+          if (!Object.keys(took.fields).length && !ops.length) { sentOk[u.key] = took; return Promise.resolve(); }
+          var body = { fields: took.fields };
           if (ops.length) body.update = { labels: ops };
           return client.put('/rest/api/3/issue/' + encodeURIComponent(u.key), body)
-            .then(function () { result.updated += 1; putOk[u.key] = true; }, function (err) {
+            .then(function () { result.updated += 1; sentOk[u.key] = took; }, function (err) {
               var eo = err.data && err.data.errors && !Array.isArray(err.data.errors) ? err.data.errors : {};
               var fe = fieldErrors(eo);
               if (fe.length && !retry) {
@@ -1271,8 +1288,10 @@
       Object.keys(ks).forEach(function (k) { keyOf[bare ? k.slice(k.indexOf(':') + 1) : k] = ks[k]; });
     }
     // result.sent: the last-sent record of every issue whose create or update
-    // went through. A type change, sprint move or field Jira refused that did
-    // not go through keeps its old value, so the next sync tries it again.
+    // went through, built from what that issue took. A type change, sprint
+    // move or field Jira refused that did not go through keeps its old value,
+    // so the next sync tries it again; a field this run did not compute (no
+    // Start date field found, an account not matched) keeps its old hash.
     function recordSent() {
       var moving = {};
       if (plan.sprints) plan.sprints.assign.forEach(function (a) { moving[a.ref.kind + ':' + a.ref.id] = true; });
@@ -1281,21 +1300,18 @@
         return e.prev && e.prev.sprint != null ? e.prev.sprint : null;
       }
       plan.epics.concat(plan.features, plan.stories).forEach(function (e) {
-        if (!e.key || !e.record) return;
-        result.sent[e.key] = { f: fieldHashes(e.fields), labels: (e.fields.labels || []).slice(), type: e.record.type, sprint: sprintOf(e) };
+        if (!e.key || !e.record || !e.sentFields) return;
+        var sf = e.sentFields;
+        result.sent[e.key] = { owner: e.record.owner, f: fieldHashes(sf), labels: (sf.labels || []).slice(),
+          type: sf.issuetype ? sf.issuetype.name : null, sprint: sprintOf(e) };
       });
       plan.updates.forEach(function (u) {
-        if (!putOk[u.key] || !u.record) return;
-        var prevF = (u.prev && u.prev.f) || {};
-        var rec = { f: {}, labels: dropped.labels ? ((u.prev && u.prev.labels) || []) : u.record.labels.slice(),
+        var took = sentOk[u.key];
+        if (!took || !u.record) return;
+        var rec = { owner: u.record.owner, f: shallow((u.prev && u.prev.f) || {}), labels: took.labels,
           type: retypeFailed[u.key] ? ((u.prev && u.prev.type) || null) : u.record.type, sprint: sprintOf(u) };
-        Object.keys(u.record.f).forEach(function (k) {
-          // changed but not sent (Jira refused the field): keep what was recorded
-          var h = k in u.fields || u.record.f[k] === prevF[k] ? u.record.f[k] : prevF[k];
-          if (h !== undefined) rec.f[k] = h;
-        });
-        // what actually went, including a parent set during this run
-        Object.keys(u.fields).forEach(function (k) { rec.f[k] = JR.hash(JSON.stringify(u.fields[k])); });
+        // fields whose hash did not move are in the old record already
+        Object.keys(took.fields).forEach(function (k) { rec.f[k] = JR.hash(JSON.stringify(took.fields[k])); });
         result.sent[u.key] = rec;
       });
     }

@@ -991,6 +991,74 @@ JR.apply(plan, client, null).then(function (result) {
         ok(!upd(p8b, nkey) && !p8b.sprints.assign.length, 'a created issue is not updated or moved on the next sync');
       });
     }).then(function () {
+      // a field refused by one issue stays recorded for the issues that took it
+      var refusal = { customfield_10015: "Field 'customfield_10015' cannot be set. It is not on the appropriate screen, or unknown." };
+      function withItems(extra) {
+        var st = RM.clone(lsState);
+        extra.forEach(function (x) { st.items.push(Object.assign({ phaseId: 'p1', workstream: 'Data', startDay: 0, durDays: 5, stories: [], deps: [] }, x)); });
+        return RM.normalizeState(st);
+      }
+      function info10(st) { var inf = lsInfo(st); inf.remote['HW-11'] = { summary: 'Gamma', done: false, type: 'Story', typeId: '10', subtask: false }; return inf; }
+      var nk10 = 950;
+      var c10 = { get: function () { return Promise.resolve({}); },
+        post: function (p, b) {
+          if (p !== '/rest/api/3/issue/bulk') return Promise.resolve({});
+          // New B's screen has no Start date
+          var issues = [], errors = [];
+          b.issueUpdates.forEach(function (x, i) {
+            if (x.fields.summary === 'New B' && x.fields.customfield_10015) errors.push({ failedElementNumber: i, elementErrors: { errorMessages: [], errors: refusal } });
+            else issues.push({ key: 'HW-' + (nk10++) });
+          });
+          return Promise.resolve({ issues: issues, errors: errors });
+        },
+        // HW-11's screen has no Start date
+        put: function (p, b) {
+          if (p === '/rest/api/3/issue/HW-11' && b.fields.customfield_10015) { var e = new Error('refused'); e.status = 400; e.data = { errors: refusal }; return Promise.reject(e); }
+          return Promise.resolve(null);
+        } };
+      var s10 = withItems([{ id: 'c', num: 2, feature: 'Gamma', jiraKey: 'HW-11' }]);
+      var p10 = JR.plan(s10, lsCfg, info10(s10));
+      var start = upd(p10, 'HW-10').record.f.customfield_10015, startVal = upd(p10, 'HW-10').fields.customfield_10015;
+      return JR.apply(p10, c10, null).then(function (r10) {
+        eq(r10.sent['HW-10'].f.customfield_10015, start, 'an update that took a field keeps its hash when a later issue refuses it');
+        ok(r10.sent['HW-11'] && !('customfield_10015' in r10.sent['HW-11'].f), '…the issue that refused it does not record it');
+        var s10b = synced(s10, p10, r10);
+        var p10b = JR.plan(s10b, lsCfg, info10(s10b));
+        ok(!upd(p10b, 'HW-10'), 'the next sync leaves the issue that took the field alone');
+        eq(upd(p10b, 'HW-11') && upd(p10b, 'HW-11').fields, { customfield_10015: startVal }, '…and retries it only where it was refused');
+        var s13 = withItems([{ id: 'n1', num: 3, feature: 'New A' }, { id: 'n2', num: 4, feature: 'New B' }]);
+        var p13 = JR.plan(s13, lsCfg, info10(s13));
+        return JR.apply(p13, c10, null).then(function (r13) {
+          var kA = r13.itemKeys.n1, kB = r13.itemKeys.n2;
+          ok(kA && kB, 'setup: both new features were created');
+          eq(r13.sent[kA] && r13.sent[kA].f.customfield_10015, start, 'a create that took a field keeps its hash when another create refuses it');
+          ok(r13.sent[kB] && !('customfield_10015' in r13.sent[kB].f), '…the refused create does not record it');
+          eq(r13.sent[kA] && r13.sent[kA].owner, 'feature:n1', 'a create records its owner');
+        });
+      });
+    }).then(function () {
+      // a run that could not compute a field (no Start date field found) keeps its recorded hash
+      var s11 = RM.clone(s1); RM.itemById(s11, 'b').feature = 'Beta 11';
+      var inf11 = lsInfo(s11); inf11.startField = null;
+      var p11 = JR.plan(s11, lsCfg, inf11);
+      eq(upd(p11, 'HW-10').fields, { summary: 'Beta 11' }, 'setup: only the title goes');
+      return JR.apply(p11, lsClient(), null).then(function (r11) {
+        eq(r11.sent['HW-10'].f.customfield_10015, s1.meta.jira.sent['HW-10'].f.customfield_10015, 'a field absent from this run keeps its recorded hash');
+        var s11b = synced(s11, p11, r11);
+        ok(!upd(JR.plan(s11b, lsCfg, lsInfo(s11b)), 'HW-10'), 'the next normal sync sends nothing');
+      });
+    }).then(function () {
+      // a record belongs to the item that made it
+      eq(s1.meta.jira.sent['HW-10'].owner, 'feature:b', 'the record names its owner');
+      eq(s1.meta.jira.sent['HW-1'].owner, 'epic:Ep', '…an epic too');
+      var s12 = RM.clone(s1);
+      RM.itemById(s12, 'b').jiraKey = null;
+      s12.items.push({ id: 'z', num: 2, phaseId: 'p1', feature: 'Zed', workstream: 'Web', size: 'S', jiraKey: 'HW-10', stories: [], deps: [] });
+      s12 = RM.normalizeState(s12);
+      var u12 = upd(JR.plan(s12, lsCfg, lsInfo(s12)), 'HW-10');
+      ok(u12 && u12.fields.summary === 'Zed' && u12.fields.description, 'a key relinked to another item is sent in full');
+      eq(u12 && u12.labelOps, { add: ['ws-web', 'phase-p', 'size-s'], remove: [] }, '…and never removes the other item’s labels');
+    }).then(function () {
       // auto-sync: a due retype with no field change is not "nothing to do"
       var s9 = RM.clone(s1);
       s9.meta.jira.lastSync = '2026-12-01T00:00:00Z';
