@@ -593,6 +593,74 @@ JR.apply(plan, client, null).then(function (result) {
     ok(outs.indexOf('HW-40') !== -1 && outs.indexOf('HW-41') !== -1, 'apply links to an out-of-scope blocker by its existing key');
   });
 }).then(function () {
+  console.log('— rich text to ADF');
+  function T(text, marks) { var n = { type: 'text', text: text }; if (marks) n.marks = marks; return n; }
+  function P() { return { type: 'paragraph', content: Array.prototype.slice.call(arguments) }; }
+  var B = [{ type: 'strong' }];
+  var fixtures = [];
+  function conv(html) { var r = JR.htmlToAdf(html); fixtures.push(r); return r; }
+  eq(conv('<p>The team gets <b>a repo</b>.</p>'), [P(T('The team gets '), T('a repo', B), T('.'))], 'bold inside a paragraph becomes a strong mark');
+  eq(conv('<div><b>Includes</b></div><ul><li>ECT repos (ADR-029)<div><br></div></li><li><b>User groups:</b> ECT engineers</li></ul>'), [
+    P(T('Includes', B)),
+    { type: 'bulletList', content: [
+      { type: 'listItem', content: [P(T('ECT repos (ADR-029)'))] },
+      { type: 'listItem', content: [P(T('User groups:', B), T(' ECT engineers'))] }] }
+  ], 'heading line + bullet list with bold lead-ins; the empty div is dropped');
+  eq(conv('<ul><li>a<ul><li>b</li></ul></li></ul>'), [{ type: 'bulletList', content: [{ type: 'listItem', content: [
+    P(T('a')), { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('b'))] }] }] }] }], 'nested lists stay nested');
+  eq(conv('<ol><li>one</li></ol>'), [{ type: 'orderedList', content: [{ type: 'listItem', content: [P(T('one'))] }] }], 'ol becomes orderedList');
+  eq(conv('<i>a</i> <em>b</em><u>c</u><s>d</s>'), [P(T('a', [{ type: 'em' }]), T(' '), T('b', [{ type: 'em' }]), T('c', [{ type: 'underline' }]), T('d', [{ type: 'strike' }]))],
+    'i/em, u and s become em, underline and strike');
+  eq(conv('<i>a</i><em>b</em>'), [P(T('ab', [{ type: 'em' }]))], 'neighbouring runs with the same marks merge');
+  eq(conv('<b><i>x</i></b>'), [P(T('x', [{ type: 'strong' }, { type: 'em' }]))], 'nested marks combine on one text node');
+  eq(conv('<p>line1<br>line2<br></p>'), [P(T('line1'), { type: 'hardBreak' }, T('line2'))], 'br is a hard break; a trailing br is dropped');
+  eq(conv('see https://x.io/a.'), [P(T('see '), T('https://x.io/a', [{ type: 'link', attrs: { href: 'https://x.io/a' } }]), T('.'))], 'URLs become link marks');
+  eq(conv('a &amp; b&nbsp;c'), [P(T('a & b c'))], 'entities are decoded');
+  eq(conv('<span>t</span>'), [P(T('t'))], 'unknown tags are unwrapped');
+  eq(conv('First\nsecond\n\nThird'), JR.adf('First\nsecond\n\nThird').content, 'plain text converts like JR.adf');
+  eq(conv(''), [], 'empty string converts to nothing');
+  eq(conv(null), [], 'null converts to nothing');
+  eq(conv('<div><br></div>'), [], 'an empty block converts to nothing');
+  eq(JR.adfDoc([P(T('x'))]), { type: 'doc', version: 1, content: [P(T('x'))] }, 'adfDoc wraps blocks in a doc');
+
+  var rs = RM.clone(state);
+  var ra = RM.itemById(rs, 'a');
+  ra.description = '<p>Desc <b>bold</b></p>';
+  ra.notes = '<ul><li>note one</li></ul>';
+  var rf = JR.featureFields(rs, ra, cfg, null, info).description;
+  fixtures.push(rf.content);
+  eq(rf.content, [P(T('Desc '), T('bold', B)), { type: 'heading', attrs: { level: 3 }, content: [T('Notes')] },
+    { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('note one'))] }] }], 'feature description: description blocks, then a Notes heading and the notes');
+  ok(JSON.stringify(rf).indexOf('Notes:') === -1, 'no "Notes:" text line anywhere');
+  var rst = ra.stories[0];
+  rst.description = 'Story desc';
+  rst.ac = '<p>Given <i>x</i></p>';
+  var sfd = JR.storyFields(rs, ra, rst, cfg, null, info).description;
+  fixtures.push(sfd.content);
+  eq(sfd.content, [P(T('Story desc')), { type: 'heading', attrs: { level: 3 }, content: [T('Acceptance criteria')] },
+    P(T('Given '), T('x', [{ type: 'em' }]))], 'story description: the ac section gets an Acceptance criteria heading');
+  var cfgNo = JR.cfgOf(rs, {}); cfgNo.pushStories = false;
+  ra.stories[1].done = true;
+  var ck = JR.featureFields(rs, ra, cfgNo, null, info).description.content;
+  fixtures.push(ck);
+  eq(ck.slice(1, 3), [{ type: 'heading', attrs: { level: 3 }, content: [T('Stories')] },
+    { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('☐ Story one'))] }, { type: 'listItem', content: [P(T('☑ Story two'))] }] }],
+    'the story checklist is a Stories heading over a ☐/☑ bullet list');
+
+  var fp0 = RM.clone(state); RM.itemById(fp0, 'a').description = '<p>make it work</p>';
+  var fp1 = RM.clone(state); RM.itemById(fp1, 'a').description = '<p>make it <b>work</b></p>';
+  ok(JR.fingerprint(fp0) !== JR.fingerprint(fp1), 'a formatting-only change alters the fingerprint');
+  ok(JR.fingerprint(fp0, ['Data']) !== JR.fingerprint(fp1, ['Data']), '…and the workstream-scoped fingerprint');
+
+  var empties = 0;
+  (function walk(n) {
+    if (Array.isArray(n)) { n.forEach(walk); return; }
+    if (!n || typeof n !== 'object') return;
+    if (n.type === 'text' && !n.text) empties++;
+    if (n.content) walk(n.content);
+  })(fixtures);
+  eq(empties, 0, 'no ADF text node is empty');
+}).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }, function (e) { console.error(e); process.exit(1); });
