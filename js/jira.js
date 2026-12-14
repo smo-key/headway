@@ -435,6 +435,19 @@
     hw.names.forEach(function (n) { want[normName(n)] = true; });
     return (catalog || []).filter(function (f) { return want[normName(f.name)] && (!hw.size || f.kind === 'number'); });
   };
+  // every Jira field a sync could write (auto matches and chosen ids):
+  // read back with the linked issues so a value Jira holds is never overwritten
+  JR.mappedFieldIds = function (state, catalog) {
+    var map = fieldMapOf(state), out = [];
+    function add(id) { if (out.indexOf(id) === -1) out.push(id); }
+    JR.mappableFields(state).forEach(function (hw) {
+      var c = map[hw.key] || 'auto';
+      if (c === 'desc') return;
+      if (c === 'auto') JR.autoCandidates(hw, catalog).forEach(function (f) { add(f.id); });
+      else if ((catalog || []).some(function (f) { return f.id === c; })) add(c);
+    });
+    return out;
+  };
   // the Jira field one Headway field goes to on one issue type:
   // { field, allowed } or null (description / not sent); notes collects why not
   // fallback: the text's place without a field ('desc' or 'none')
@@ -485,9 +498,11 @@
       return hit ? { value: hit.value != null ? hit.value : hit.name } : undefined;
     }
     if (kind === 'date') {
-      var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(txt);
-      if (m) return txt;
-      var d = new Date(txt);
+      // ISO (a time part is dropped), or a month name with a 4-digit year
+      var m = /^(\d{4})-(\d{2})-(\d{2})(T.*)?$/.exec(txt);
+      if (m) return +m[2] >= 1 && +m[2] <= 12 && +m[3] >= 1 && +m[3] <= 31 ? m[1] + '-' + m[2] + '-' + m[3] : undefined;
+      if (!/\b\d{4}\b/.test(txt) || !/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\b/i.test(txt)) return undefined;
+      var d = new Date(txt.replace(/(\d+)(st|nd|rd|th)\b/, '$1'));
       return isNaN(d.getTime()) ? undefined : RM.fmtISO(d);
     }
     if (kind === 'list') {
@@ -540,8 +555,13 @@
       var v = t ? JR.fieldValue(t.field.kind, x.html, t.allowed) : undefined;
       if (t && v !== undefined) {
         f[t.field.id] = v;
-        if (ctx) (ctx.mapped = ctx.mapped || {})[t.field.id] = true;
-        if (fallback === 'desc' && v !== null) parts.push({ blocks: section(x.title, x.html), field: t.field.id });
+        if (ctx) {
+          (ctx.mapped = ctx.mapped || {})[t.field.id] = true;
+          (ctx.own = ctx.own || {})[t.field.id] = { legacy: fallback === 'desc', html: x.html, name: t.field.name };
+        }
+        // a built-in section cut to fit a one-line field keeps its full text in the description too
+        var cut = t.field.kind === 'text' && plainLine(x.html).length > JR.TEXT_MAX;
+        if (fallback === 'desc' && v !== null) parts.push({ blocks: section(x.title, x.html), field: cut ? null : t.field.id });
         return;
       }
       if (t && notes && !bad[x.hw.key]) { bad[x.hw.key] = true; notes['Some ' + x.hw.label + ' values don’t fit Jira’s ' + t.field.name + ' field — ' + (fallback === 'desc' ? 'kept in the description' : 'not sent')] = true; }
@@ -549,6 +569,13 @@
     });
     if (ctx) ctx.desc = parts;
     return parts;
+  }
+  // sections an issue keeps in its description although their field is
+  // mapped (Jira's field held other text when mapping began): record.keep
+  function keepMap(ctx) {
+    var out = {};
+    ((ctx && ctx.keep) || []).forEach(function (k) { out[k] = true; });
+    return out;
   }
   function descOf(parts, back) {
     return JR.adfDoc(joinSections(parts.filter(function (p) { return !p.field || (back && back[p.field]); }).map(function (p) { return p.blocks; })));
@@ -575,7 +602,7 @@
         it.size ? 'size-' + slug(it.size) : ''
       ].concat(tagLabels(it)).filter(Boolean)
     };
-    f.description = descOf(mapExtras(state, f, it, 'feature', info, [JR.htmlToAdf(it.description), checklist], ctx));
+    f.description = descOf(mapExtras(state, f, it, 'feature', info, [JR.htmlToAdf(it.description), checklist], ctx), keepMap(ctx));
     var pr = priorityField(RM.prioritySchemeOf(state), it.priority);
     if (pr) f.priority = pr;
     withDates(f, meta, it.startDay, it.durDays, it.deadline, info);
@@ -594,7 +621,7 @@
       labels: [JR.storyUnderEpic(state, it, st, info) ? '' : 'feature-' + slug(it.feature), it.workstream ? 'ws-' + slug(it.workstream) : '']
         .concat(tagLabels(st)).filter(Boolean)
     };
-    f.description = descOf(mapExtras(state, f, st, 'story', info, [JR.htmlToAdf(st.description)], ctx));
+    f.description = descOf(mapExtras(state, f, st, 'story', info, [JR.htmlToAdf(st.description)], ctx), keepMap(ctx));
     var pr = priorityField(RM.prioritySchemeOf(state, 'story'), st.priority);
     if (pr) f.priority = pr;
     // a story without its own timeline rides along with the feature's dates
@@ -745,7 +772,54 @@
     }
     // mapped fields: notes once per field / type, the field ids in use
     var fctx = { notes: {}, mapped: {} };
-    function fieldsCtx() { return { notes: fctx.notes, mapped: fctx.mapped, desc: null }; }
+    function fieldsCtx(prev) { return { notes: fctx.notes, mapped: fctx.mapped, desc: null, own: {}, keep: (prev && prev.keep) || [] }; }
+    // first sync of a mapped field on a linked issue (its record has no hash
+    // for it): Jira is the source of truth, so the field is sent only when
+    // Jira's value is empty. Otherwise Headway's value becomes the baseline
+    // without sending, and a built-in section stays in that issue's
+    // description (record.keep). Values Jira did not return count as held.
+    var held = {}, unread = {};
+    function emptyValue(v) {
+      return v == null || v === '' || (Array.isArray(v) && !v.length) || (typeof v === 'object' && v.type === 'doc' && !JR.adfToText(v).trim());
+    }
+    function textOf(v) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) v = v.type === 'doc' ? JR.adfToText(v) : (v.value != null ? v.value : v.name);
+      return lc(Array.isArray(v) ? v.join(' ') : v).replace(/\s+/g, ' ');
+    }
+    function holdMapped(entry, prev, ctx, r) {
+      var keep = (ctx.keep || []).slice(), any = false;
+      Object.keys(ctx.own || {}).forEach(function (k) {
+        if (!(k in entry.fields) || (prev && prev.f && k in prev.f)) return;
+        var vals = r && r.values, known = !!vals && Object.prototype.hasOwnProperty.call(vals, k);
+        if (known && emptyValue(vals[k])) return;
+        var m = ctx.own[k];
+        var same = known && textOf(vals[k]) === lc(plainLine(m.html));
+        delete entry.fields[k];
+        entry.caughtF = entry.caughtF || {};
+        entry.caughtF[k] = entry.record.f[k];
+        any = true;
+        if (same) return;
+        var bucket = known ? held : unread;
+        bucket[m.name] = (bucket[m.name] || 0) + 1;
+        if (m.legacy && keep.indexOf(k) === -1) keep.push(k);
+      });
+      if (keep.length > (ctx.keep || []).length) {
+        var back = {};
+        keep.forEach(function (k) { back[k] = true; });
+        var d = descOf(entry.descParts, back), h = JR.hash(JSON.stringify(d));
+        entry.record.f.description = h;
+        if (prev && prev.f && prev.f.description === h) delete entry.fields.description;
+        else entry.fields.description = d;
+      }
+      if (keep.length) {
+        entry.record.keep = keep;
+        entry.descBack = {};
+        keep.forEach(function (k) { entry.descBack[k] = true; });
+      }
+      entry.changed = !!(Object.keys(entry.fields).length || entry.labelOps.add.length || entry.labelOps.remove.length);
+      if (any) plan.catchUps.push(entry.key);
+      return any;
+    }
     // a create never sends an empty mapped field
     function noNulls(f) { Object.keys(f).forEach(function (k) { if (f[k] === null) delete f[k]; }); return f; }
     var epicKey = {};
@@ -820,7 +894,7 @@
       // again), and is not placed in sprints (Jira keeps epics off them)
       var featEpic = JR.featureIsEpic(state, it, info), featRetype = null;
       var parent = it.epic && !featEpic ? (epicKey[it.epic] || null) : null;
-      var fc = fieldsCtx();
+      var fc = fieldsCtx(recOf(it.jiraKey, 'feature:' + it.id));
       var fields = JR.featureFields(state, it, cfg, parent, info, fc);
       var entry = { id: it.id, num: it.num, title: it.feature, epic: featEpic ? '' : it.epic || '', fields: fields, kind: 'feature', owner: 'feature:' + it.id, descParts: fc.desc };
       if (it.jiraKey && remote[it.jiraKey] === null) { plan.missing.push({ kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature }); return; }
@@ -831,6 +905,7 @@
         plan.keys['feature:' + it.id] = it.jiraKey;
         entry.key = it.jiraKey;
         gate(entry, updFields(fields), fields.labels, fields.issuetype.name, sprintRec(fday, prev));
+        var fheld = holdMapped(entry, prev, fc, remote[it.jiraKey]);
         var rt = retypeOf(info, state, it, 'feature', remote[it.jiraKey], { kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature, parentKey: null },
           prev && prev.type);
         if (rt) { plan.retypes.push(rt); featRetype = rt; }
@@ -848,7 +923,7 @@
         if (cu || moves === 'record') plan.catchUps.push(it.jiraKey);
         // an epic created in this run becomes its parent during apply
         if (cfg.pushEpics && it.epic && !featEpic && !epicKey[it.epic]) entry.changed = true;
-        if (entry.changed || rt || moves || cu) plan.updates.push(entry);
+        if (entry.changed || rt || moves || cu || fheld) plan.updates.push(entry);
         // done is sticky in both directions: Jira's Done comes back to
         // Headway; Headway's Done moves the Jira issue to a done status
         var r = remote[it.jiraKey];
@@ -873,7 +948,7 @@
           if (!nest && !under) anyFlat = true;
           if (under) anyUnder = true;
           if (wait) anyWait = true;
-          var sc = fieldsCtx();
+          var sc = fieldsCtx(recOf(st.jiraKey, 'story:' + st.id));
           var sf = JR.storyFields(state, it, st, cfg, nest || (under && !(wait && !st.jiraKey)) ? (it.jiraKey || null) : null, info, sc);
           var se = { id: st.id, itemId: it.id, title: st.title, fields: sf, kind: 'story', owner: 'story:' + st.id, nest: nest, under: under, waitFor: wait, descParts: sc.desc };
           if (!nest && !under) plan.storyLinks.push({ storyId: st.id, itemId: it.id });
@@ -888,6 +963,7 @@
             plan.keys['story:' + st.id] = st.jiraKey;
             se.key = st.jiraKey;
             gate(se, updFields(sf), sf.labels, sf.issuetype.name, sprintRec(sday, sprev));
+            var sheld = holdMapped(se, sprev, sc, remote[st.jiraKey]);
             var srt = retypeOf(info, state, st, 'story', remote[st.jiraKey],
               { kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, parentKey: it.jiraKey || null, under: under }, sprev && sprev.type);
             if (srt) plan.retypes.push(srt);
@@ -909,7 +985,7 @@
             }
             var scu = typeCaughtUp(info, state, st, 'story', remote[st.jiraKey], sprev && sprev.type);
             if (scu || smoves === 'record') plan.catchUps.push(st.jiraKey);
-            if ((se.changed || srt || smoves || scu) && plan.updates.indexOf(se) === -1) plan.updates.push(se);
+            if ((se.changed || srt || smoves || scu || sheld) && plan.updates.indexOf(se) === -1) plan.updates.push(se);
             var sr = remote[st.jiraKey];
             if (sr && sr.done && !st.done) plan.pulls.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, done: true, status: sr.status });
             if (sr && !sr.done && st.done) plan.transitions.push({ kind: 'story', id: st.id, key: st.jiraKey, title: st.title });
@@ -979,6 +1055,12 @@
       });
     }
     Object.keys(fctx.notes).forEach(function (n) { plan.notes.push(n); });
+    Object.keys(held).forEach(function (n) {
+      plan.notes.push(held[n] === 1 ? '1 issue already has ' + n + ' in Jira — left as it is' : held[n] + ' issues already have ' + n + ' in Jira — left as they are');
+    });
+    Object.keys(unread).forEach(function (n) {
+      plan.notes.push(n + ' could not be read from Jira for ' + unread[n] + ' issue' + (unread[n] === 1 ? '' : 's') + ' — left as ' + (unread[n] === 1 ? 'it is' : 'they are'));
+    });
     plan.mappedIds = Object.keys(fctx.mapped);
     // people: who resolved, who did not
     var people = {}, unresolved = [];
@@ -1138,13 +1220,16 @@
   // a few in flight; a bad key must not sink the whole sync
   // sprintField (optional): the site's Sprint custom field id; each record
   // then carries sprints [{ id, name, state, startDate, endDate }] and sprintKnown
-  JR.fetchRemote = function (client, keys, onProgress, sprintField) {
+  // extra: mapped Jira field ids whose values come back as r.values (missing = null)
+  JR.fetchRemote = function (client, keys, onProgress, sprintField, extra) {
+    extra = Array.isArray(extra) ? extra : [];
     var out = {}, i = 0, done = 0;
     var uniq = keys.filter(function (k, idx) { return keys.indexOf(k) === idx; });
     function next() {
       if (i >= uniq.length) return Promise.resolve();
       var key = uniq[i++];
-      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype,parent' + (sprintField ? ',' + sprintField : '')).then(function (iss) {
+      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype,parent' + (sprintField ? ',' + sprintField : '') +
+        extra.map(function (f) { return ',' + f; }).join('')).then(function (iss) {
         var st = iss && iss.fields && iss.fields.status;
         var ty = iss && iss.fields && iss.fields.issuetype;
         out[key] = { summary: iss && iss.fields ? iss.fields.summary : '',
@@ -1152,6 +1237,10 @@
           cat: st && st.statusCategory ? st.statusCategory.key || '' : '',
           type: ty ? ty.name || '' : '', typeId: ty ? ty.id || null : null, subtask: !!(ty && ty.subtask),
           parent: iss && iss.fields && iss.fields.parent ? iss.fields.parent.key || null : null };
+        if (extra.length) {
+          out[key].values = {};
+          extra.forEach(function (f) { var v = iss && iss.fields ? iss.fields[f] : null; out[key].values[f] = v === undefined ? null : v; });
+        }
         if (sprintField) {
           var sv = iss && iss.fields ? iss.fields[sprintField] : null;
           out[key].sprintKnown = true;
@@ -1373,7 +1462,8 @@
         }, function (err) { info.notes.push('Could not read boards: ' + errText(err)); });
       })
       .then(function () {
-        return JR.fetchRemote(client, JR.keysOf(state, cfg), progress, info.board ? info.sprintField : null).then(function (remote) { info.remote = remote; });
+        var extra = info.fields ? JR.mappedFieldIds(state, info.fields) : [];
+        return JR.fetchRemote(client, JR.keysOf(state, cfg), progress, info.board ? info.sprintField : null, extra).then(function (remote) { info.remote = remote; });
       })
       .then(function () { return info; });
   };
@@ -1468,8 +1558,12 @@
     Object.keys(o).forEach(function (k) { out[k] = o[k]; });
     return out;
   }
-  function dropField(entries, field) {
+  // types (optional): only entries of these issue types (a mapped field
+  // one type refused stays on the others)
+  function entryType(e) { return (e.fields && e.fields.issuetype && e.fields.issuetype.name) || (e.record && e.record.type) || null; }
+  function dropField(entries, field, types) {
     entries.forEach(function (e) {
+      if (types && types.indexOf(entryType(e)) === -1) return;
       var had = Object.prototype.hasOwnProperty.call(e.fields, field);
       delete e.fields[field];
       // a refused mapped field: its text goes back into the description
@@ -1525,7 +1619,7 @@
             else result.errors.push((e.title || e.name) + ': no key returned');
           });
           var bf = Object.keys(badFields);
-          if (bf.length) bf.forEach(function (f) { dropped[f] = true; dropField(entries, f); });
+          if (bf.length) bf.forEach(function (f) { dropped[f] = true; dropField(entries, f, mapped && mapped[f] ? result.refused[f] || [] : null); });
           if (again.length) return run(again, true);
         });
     }
@@ -1576,6 +1670,8 @@
     var dropped = {};
     var mapped = {};
     (plan.mappedIds || []).forEach(function (id) { mapped[id] = true; });
+    // a mapped field is dropped only from the issue types that refused it
+    function typesOf(f) { return mapped[f] ? result.refused[f] || [] : null; }
     // what went through, per key, for the last-sent records
     var sentOk = {}, retypeFailed = {}, placed = {};
     // retypes that went through, for the Relates link a story moved out of
@@ -1594,7 +1690,7 @@
         plan.updates.forEach(function (u) {
           if (u.kind === 'feature' && u.epic && result.epicKeys[u.epic]) u.fields.parent = { key: result.epicKeys[u.epic] };
         });
-        Object.keys(dropped).forEach(function (f) { dropField(plan.features, f); dropField(plan.stories, f); dropField(plan.updates, f); });
+        Object.keys(dropped).forEach(function (f) { dropField(plan.features, f, typesOf(f)); dropField(plan.stories, f, typesOf(f)); dropField(plan.updates, f, typesOf(f)); });
         return bulkCreate(client, plan.features, 'features', result, progress, dropped, mapped);
       })
       // 2. features
@@ -1607,7 +1703,7 @@
         // a nesting story whose feature never got a key cannot be created
         var ready = plan.stories.filter(function (s) { return s.nest === false || !!s.fields.parent; });
         plan.stories.forEach(function (s) { if (s.nest !== false && !s.fields.parent) result.errors.push(s.title + ': feature has no Jira key yet'); });
-        Object.keys(dropped).forEach(function (f) { dropField(plan.stories, f); dropField(plan.updates, f); });
+        Object.keys(dropped).forEach(function (f) { dropField(plan.stories, f, typesOf(f)); dropField(plan.updates, f, typesOf(f)); });
         return bulkCreate(client, ready, 'stories', result, progress, dropped, mapped);
       })
       // 3. stories, then type changes (before the updates, so those carry
@@ -1649,7 +1745,7 @@
         }, Promise.resolve());
       })
       .then(function () {
-        Object.keys(dropped).forEach(function (f) { dropField(plan.updates, f); });
+        Object.keys(dropped).forEach(function (f) { dropField(plan.updates, f, typesOf(f)); });
         var i = 0;
         function put(u, retry) {
           // a story whose feature is being retyped to Epic takes its parent
@@ -1679,7 +1775,7 @@
               var fe = fieldErrors(eo, mapped);
               if (fe.length && !retry) {
                 noteRefused(result, mapped, fe, u.record && u.record.type);
-                fe.forEach(function (f) { dropped[f] = true; dropField(plan.updates, f); });
+                fe.forEach(function (f) { dropped[f] = true; dropField(plan.updates, f, typesOf(f)); });
                 return put(u, true);
               }
               if (u.fields.parent && parentRefused(eo) && !retry) {
@@ -1879,6 +1975,7 @@
         var took = sentOk[u.key];
         if (!took || !u.record) return;
         var rec = { owner: u.record.owner, f: shallow((u.prev && u.prev.f) || {}), labels: took.labels,
+          keep: u.record.keep || (u.prev && u.prev.keep) || undefined,
           type: retypeFailed[u.key] ? ((u.prev && u.prev.type) || null) : u.record.type, sprint: sprintOf(u) };
         // fields Jira already had as Headway wants them
         Object.keys(u.caughtF || {}).forEach(function (k) { if (u.caughtF[k]) rec.f[k] = u.caughtF[k]; });
@@ -2945,7 +3042,7 @@
         var ref = ids.filter(function (id) { return refused[id] && refused[id].length; }).map(function (id) {
           return 'Jira refused ' + esc(nameOf(id)) + ' on ' + esc(refused[id].join(', ')) + ' — kept in the description';
         });
-        return '<tr><td>' + esc(hw.label) + '</td><td><select data-jrfield="' + esc(hw.key) + '">' + opts + '</select>' +
+        return '<tr><td>' + esc(hw.label) + '</td><td><select data-jrfield="' + esc(hw.key) + '" aria-label="' + esc('Jira field for ' + hw.label) + '">' + opts + '</select>' +
           (ref.length ? '<div class="m-hint jr-warn">' + ref.join('<br>') + ' <button data-jrfield-retry="' + esc(hw.key) + '">Try again</button></div>' : '') +
           '</td></tr>';
       }).join('') + '</tbody></table>';

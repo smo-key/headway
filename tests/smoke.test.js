@@ -3462,6 +3462,7 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(/Field mapping/.test(fmCard.textContent), 'Setup → Jira has a Field mapping section');
   const acSel = fmCard.querySelector('select[data-jrfield="ac"]');
   ok(!!acSel && !!fmCard.querySelector('select[data-jrfield="notes"]') && !!fmCard.querySelector('select[data-jrfield="enables"]'), 'a row per Headway field');
+  eqS(acSel && acSel.getAttribute('aria-label'), 'Jira field for Acceptance criteria', 'each select is labelled for screen readers');
   ok(acSel && /Auto.*Acceptance Criteria/.test(acSel.options[0].textContent), 'Auto names the field it matched');
   ok(acSel && /Auto.*description/i.test(fmCard.querySelector('select[data-jrfield="enables"]').options[0].textContent), 'Auto without a match says description section');
   ok(acSel && Array.prototype.some.call(acSel.options, function (o) { return o.value === 'customfield_6' && /Other text/.test(o.textContent); }), 'every Jira field is offered by name');

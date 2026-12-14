@@ -1955,6 +1955,10 @@ JR.apply(plan, client, null).then(function (result) {
   var fsL = fmState(); fsL.items[0].notes = '<p>' + new Array(300).join('x') + '</p>';
   var lv = JR.plan(fsL, fcfg, fmInfo()).features[0].fields.customfield_2;
   ok(lv.length === 255 && lv.slice(-1) === '…', 'text over 255 characters is cut with an ellipsis');
+  ok(/Notes/.test(descText(JR.plan(fsL, fcfg, fmInfo()).features[0].fields)), '…and a cut built-in section keeps its full text in the description');
+  eq([JR.fieldValue('date', '1'), JR.fieldValue('date', 'soon'), JR.fieldValue('date', '2026-09-01'), JR.fieldValue('date', 'Sep 1, 2026'), JR.fieldValue('date', '1 September 2026')],
+    [undefined, undefined, '2026-09-01', '2026-09-01', '2026-09-01'], 'dates: ISO or a month name with a year, nothing looser');
+  eq(JR.mappedFieldIds(fs0, FMF).sort(), ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_4', 'customfield_5'], 'the Jira fields a sync reads back are the mapped candidates');
   // no match in options -> stays in the description
   var fsN = fmState(); fsN.items[0].custom.cRisk = 'Catastrophic';
   var fN = JR.plan(fsN, fcfg, fmInfo()).features[0].fields;
@@ -2002,9 +2006,68 @@ JR.apply(plan, client, null).then(function (result) {
   ok(/Given a user/.test(descText(pX.stories[0].fields)) && pX.notes.some(function (n) { return /customfield_999/.test(n); }), 'a chosen field Jira no longer has: description + note');
   // records gate mapped fields like any other
   var fsR = fmState(); fsR.items[0].jiraKey = 'HW-1'; fsR.items[0].stories[0].jiraKey = 'HW-2';
-  var p0 = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo());
+  var emptyVals = { customfield_1: null, customfield_2: null, customfield_3: null, customfield_4: null, customfield_5: null, customfield_6: null };
+  function withRemote(inf, r) { inf.remote = r; return inf; }
+  var rEmpty = { 'HW-1': { summary: 'Feat', values: emptyVals }, 'HW-2': { summary: 'Story', values: emptyVals } };
+  var p0 = JR.plan(fsR, JR.cfgOf(fsR, {}), withRemote(fmInfo(), rEmpty));
   var u2 = p0.updates.filter(function (u) { return u.key === 'HW-2'; })[0];
-  ok(u2 && u2.fields.customfield_1 && u2.fields.description, 'upgrade: an already-synced story sends the new field and its slimmer description once');
+  ok(u2 && u2.fields.customfield_1 && u2.fields.description, 'upgrade: a linked story whose Jira AC field is empty gets the field and its slimmer description once');
+  // upgrade with Jira values already there (review fix 1): records as a
+  // sync before field mapping left them (no catalog: everything in the description)
+  var fsU = fmState(); fsU.items[0].jiraKey = 'HW-1'; fsU.items[0].stories[0].jiraKey = 'HW-2';
+  var infoOld = fmInfo(); delete infoOld.fields;
+  var pOld = JR.plan(fsU, JR.cfgOf(fsU, {}), infoOld);
+  fsU.meta.jira.sent = {};
+  pOld.updates.forEach(function (u) { fsU.meta.jira.sent[u.key] = u.record; });
+  var rFull = { 'HW-1': { summary: 'Feat', values: { customfield_2: 'Jira notes', customfield_4: { value: 'Low' }, customfield_5: null } },
+    'HW-2': { summary: 'Story', values: { customfield_1: JR.adfDoc(JR.htmlToAdf('<p>Jira AC</p>')), customfield_3: 8, customfield_4: null } } };
+  var pF = JR.plan(fsU, JR.cfgOf(fsU, {}), withRemote(fmInfo(), rFull));
+  var uF2 = pF.updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  ok(uF2 && !('customfield_3' in uF2.fields) && !('customfield_1' in uF2.fields), 'upgrade: Story points and AC Jira already holds are not overwritten');
+  ok(uF2 && !('description' in uF2.fields), '…and the AC section stays in that issue’s description (no description re-send)');
+  ok(uF2 && uF2.fields.customfield_4 && uF2.fields.customfield_4.value === 'Medium', '…a field Jira has empty is filled');
+  ok(uF2 && uF2.caughtF && uF2.caughtF.customfield_3 && uF2.caughtF.customfield_1, '…the held fields are recorded as the baseline');
+  ok(pF.notes.some(function (n) { return /^1 issue already has Story Points in Jira — left as it is/.test(n); }), 'one note per held field');
+  var uF1 = pF.updates.filter(function (u) { return u.key === 'HW-1'; })[0];
+  ok(uF1 && !('customfield_2' in uF1.fields) && !('customfield_4' in uF1.fields) && uF1.fields.customfield_5 === '2026-09-01', 'feature: held Notes and Risk, empty date filled');
+  ok(uF1 && !('description' in uF1.fields), '…its Notes section stays in the description');
+  // unknown Jira values (not read): nothing is overwritten
+  var pU = JR.plan(fsU, JR.cfgOf(fsU, {}), withRemote(fmInfo(), { 'HW-1': { summary: 'Feat' }, 'HW-2': { summary: 'Story' } }));
+  ok(!pU.updates.some(function (u) { return Object.keys(u.fields).length; }), 'Jira values not read: nothing is sent');
+  // the record keeps the section in place on later syncs; a Headway edit sends both
+  var fsK = RM.clone(fsU);
+  var cK = { calls: [], get: function () { return Promise.resolve({ transitions: [] }); }, post: function () { return Promise.resolve({}); },
+    put: function (p, b) { cK.calls.push([p, b]); return Promise.resolve(null); } };
+  return JR.apply(pF, cK, null).then(function (rK) {
+    JR.applyToState(fsK, pF, rK, null);
+    // a refusal on one issue type leaves other types' updates alone (review fix 2)
+    var fs2 = RM.clone(fsR); fs2.items[0].stories[0].custom.notes = '<p>story notes</p>';
+    var p2t = JR.plan(fs2, JR.cfgOf(fs2, {}), withRemote(fmInfo(), rEmpty));
+    var c2t = { calls: [], get: function () { return Promise.resolve({ transitions: [] }); }, post: function () { return Promise.resolve({}); },
+      put: function (p, b) {
+        c2t.calls.push([p, b]);
+        if (/HW-1$/.test(p) && b.fields.customfield_2 !== undefined) { var e = new Error('x'); e.data = { errors: { customfield_2: 'Field cannot be set.' } }; return Promise.reject(e); }
+        return Promise.resolve(null);
+      } };
+    return JR.apply(p2t, c2t, null).then(function (r2t) {
+      var put2 = c2t.calls.filter(function (c) { return /HW-2$/.test(c[0]); })[0];
+      ok(put2 && put2[1].fields.customfield_2 === 'story notes', 'Notes refused on the Story-type feature still go to the Task-type story');
+      eq(r2t.refused, { customfield_2: ['Story'] }, '…and only Story is recorded as refusing it');
+    });
+  }).then(function () {
+    var fc2 = [];
+    return JR.fetchRemote({ get: function (p) { fc2.push(p); return Promise.resolve({ fields: { summary: 'S', customfield_1: 'x' } }); } }, ['HW-9'], null, null, ['customfield_1', 'customfield_3']).then(function (rm) {
+      ok(/fields=summary,status,issuetype,parent,customfield_1,customfield_3$/.test(fc2[0]), 'fetchRemote asks for the mapped fields');
+      eq(rm['HW-9'].values, { customfield_1: 'x', customfield_3: null }, '…and keeps their values (missing = empty)');
+    });
+  }).then(function () {
+    ok(fsK.meta.jira.sent['HW-2'].keep && fsK.meta.jira.sent['HW-2'].keep.indexOf('customfield_1') !== -1, 'the record remembers the section kept in the description');
+    var pK = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull));
+    ok(!pK.updates.some(function (u) { return u.changed; }), 'the next sync sends nothing');
+    fsK.items[0].stories[0].ac = '<p>New AC</p>';
+    var uK = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull)).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+    ok(uK && uK.fields.customfield_1 && uK.fields.description && /New AC/.test(JR.adfToText(uK.fields.description)), 'a Headway AC edit then goes to the field and the kept section');
+  }).then(function () {
   fsR.meta.jira.sent = { 'HW-2': u2.record, 'HW-1': p0.updates.filter(function (u) { return u.key === 'HW-1'; })[0].record };
   var p1b = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo());
   ok(!p1b.updates.some(function (u) { return u.changed; }), 'after that, nothing is sent until Headway changes');
@@ -2074,6 +2137,7 @@ JR.apply(plan, client, null).then(function (result) {
         ok(!seenD.some(function (p) { return /createmeta/.test(p); }), 'no matching field: no createmeta calls');
       });
     });
+  });
   });
 }).then(function () {
   console.log('— Epic parent: failed feature retype, move order, preview note');
