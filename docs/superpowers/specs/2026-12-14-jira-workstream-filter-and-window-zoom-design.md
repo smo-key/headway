@@ -129,3 +129,35 @@ their original type forever.
 - The workstream filter applies: only in-scope issues are retyped.
 - Type changes run before field updates, so the update uses fields valid for
   the new type.
+
+## 4. Addendum (2026-12-14): rich formatting in Jira fields
+
+**Why.** Headway's rich text (paragraphs, bold "Includes" headings, bullet lists,
+bold lead-ins like **User groups:**) arrives in Jira as flat, unformatted text:
+`featureFields` / `storyFields` run `RM.htmlToText` and `JR.adf` only builds plain
+paragraphs.
+
+**Behaviour (controller rulings, reported to the user)**
+- Rich fields go to Jira as real Atlassian Document Format: description, acceptance
+  criteria, enables, out of scope, external dependencies, notes.
+- Headway stores only `B I U S EM STRONG UL OL LI P DIV BR` (no attributes); these
+  map to ADF paragraph, bulletList, orderedList (nested lists kept), listItem,
+  hardBreak, and the marks strong / em / underline / strike. Any other tag is
+  unwrapped (its text kept). HTML entities are decoded.
+- URLs in text become ADF `link` marks, the way Headway shows them as links.
+- Empty paragraphs/blocks (`<div><br></div>`, stray `<br>` at the end of a block)
+  are dropped, so Jira shows no blank gaps.
+- Section titles ("Acceptance criteria", "Enables", "Out of scope", "External
+  dependencies", "Notes", and "Stories" for the checklist) become ADF level-3
+  headings instead of "Title:" text lines.
+- The story checklist (when stories aren't pushed) stays a bullet list with
+  "☑ " / "☐ " prefixes.
+- **One-time resync.** Formatting-only edits should count as changes, so the sync
+  fingerprint hashes the rich HTML rather than plain text. This changes every
+  document's fingerprint once: each synced document shows "Changes since the last
+  sync" one time, and the next sync re-pushes descriptions with formatting. This
+  is wanted (it reformats existing issues) and **supersedes** §1's "fingerprint
+  unchanged" constraint for this one change. The filter-scoped fingerprints keep
+  the same rule.
+- Out of scope: the Export → Jira CSV file (its import format is wiki markup).
+  Possible follow-up.

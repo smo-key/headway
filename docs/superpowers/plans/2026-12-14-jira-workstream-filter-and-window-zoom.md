@@ -14,7 +14,7 @@
 
 - ES5 style like the surrounding code (`var`, `function`, no arrow functions or modules) in `js/*.js`.
 - The workstream filter is **never written into the document**. Only localStorage holds it.
-- Unfiltered (All) sync behaves exactly as today, including the existing `JR.fingerprint(state)` value. Existing documents must not suddenly show "Changes since the last sync".
+- Unfiltered (All) sync behaves exactly as today, including the existing `JR.fingerprint(state)` value. Existing documents must not suddenly show "Changes since the last sync". Exception: Task 6 deliberately changes the fingerprint once (spec §4) so issues get re-pushed with formatting.
 - Zoom steps: `[0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]`. Default 1.
 - Keys: app zoom ⌘+ / ⌘− / ⌘0 (Ctrl on Windows/Linux; `=`/`+`/NumpadAdd, `-`/`_`/NumpadSubtract, `0`/Numpad0). Timeline zoom ⌥⌘+ / ⌥⌘−. All are inert while a dialog is open (`modalHost.hidden` false).
 - In a plain browser (`!window.__TAURI__`), Headway does not handle ⌘+ / ⌘− / ⌘0, and the View menu has no app-zoom items.
@@ -159,3 +159,34 @@
 - [ ] **Step 3: Implement.** The bulk-move body is `{ sendBulkNotification: false, targetToSourcesMapping: { '<PROJECT>,<typeId>[,<parentKey>]': { inferClassificationDefaults: true, inferFieldDefaults: true, inferStatusDefaults: true, inferSubtaskTypeDefault: true, issueIdsOrKeys: [key] } } }`. The response is `{ taskId }`. Poll the queue every 1s, for at most 60s, until `status` is `COMPLETE` (check `failedAccessibleIssues` / `invalidOrInaccessibleIssueCount` for per-issue failure) or `FAILED`/`DEAD`/`CANCELLED`. If you have web access, check the request shape against developer.atlassian.com ("Bulk move issues"); if it differs, follow the docs and note it in your report. `parentKey` for a story is its feature's Jira key (known after creates). Run retypes after creates and before updates, and report progress as `'Changing type ' + i + ' of ' + n + '…'`. In the preview, add `line(c.retype, 'issue type' + (c.retype === 1 ? '' : 's') + ' to change')` and `list('Issue types to change', plan.retypes.map(r => r.key + ' ' + r.title + ': ' + r.from + ' → ' + r.to))` (ES5). Add the retype count to the "nothing to sync" checks (`!c.retype`). In the summary line, report `N issue types changed`.
 - [ ] **Step 4:** Run `make test`. Expected: all pass.
 - [ ] **Step 5:** Commit `js/jira.js js/ai.js tests/jira.test.js` with the message `feat(jira): resync changes issue types when the type mapping changes`.
+
+### Task 6: Rich formatting in Jira fields (spec §4)
+
+**Files:**
+- Modify: `js/jira.js`: `JR.adf` (~109), `section` / `joinSections` (~51–57), `JR.featureFields`, `JR.storyFields`, `JR.fingerprint`
+- Test: `tests/jira.test.js`
+
+**Interfaces:**
+- Produces:
+  - `JR.htmlToAdf(html) -> node[]`: ADF block nodes (no `doc` wrapper). Pure string parsing, with no DOM: it must run in Node tests.
+  - `JR.adfDoc(blocks) -> { type: 'doc', version: 1, content: blocks }`.
+  - `JR.adf(text)` stays (plain text → paragraphs) for any other caller.
+- Consumes: `JR.fingerprint(state, ws)` from Task 2. Keep its signature and scoping and change only the per-item content it hashes.
+
+- [ ] **Step 1: Write failing tests** in `tests/jira.test.js` (`eq` on exact ADF):
+  - `<p>The team gets <b>a repo</b>.</p>` → `[{type:'paragraph',content:[{type:'text',text:'The team gets '},{type:'text',text:'a repo',marks:[{type:'strong'}]},{type:'text',text:'.'}]}]`.
+  - `<div><b>Includes</b></div><ul><li>ECT repos (ADR-029)<div><br></div></li><li><b>User groups:</b> ECT engineers</li></ul>` → a paragraph with a strong "Includes", then a bulletList of 2 listItems. Each listItem has exactly one paragraph; the empty `<div><br></div>` is dropped. The second item has a strong "User groups:" then " ECT engineers".
+  - Nested `<ul><li>a<ul><li>b</li></ul></li></ul>` → listItem content `[paragraph a, bulletList[listItem[paragraph b]]]`.
+  - `<ol>` → `orderedList`. `<i>`/`<em>` → `em`, `<u>` → `underline`, `<s>` → `strike`. `<b><i>x</i></b>` → a single text node with both marks.
+  - `line1<br>line2` inside a block → text, `hardBreak`, text. A trailing `<br>` at the end of a block is dropped.
+  - `see https://x.io/a.` → text `see `, text `https://x.io/a` with `marks:[{type:'link',attrs:{href:'https://x.io/a'}}]`, text `.`.
+  - `a &amp; b&nbsp;c` → text `a & b c`. Unknown tag `<span>t</span>` → text `t`. Plain text with no tags → one paragraph per blank-line-separated block (the same result `JR.adf` gives).
+  - `''`, `null` and `<div><br></div>` → `[]`.
+  - `featureFields` description: an item with rich `description` and `notes` → content starts with the description's blocks, then `{type:'heading',attrs:{level:3},content:[{type:'text',text:'Notes'}]}`, then the notes blocks. There is no "Notes:" text anywhere.
+  - `storyFields`: an `ac` section gets an `Acceptance criteria` heading.
+  - `fingerprint`: changing only `<b>` around a word in a description changes `JR.fingerprint(state)` and `JR.fingerprint(state, ['Data'])`.
+  - Every ADF text node has non-empty `text` (walk all fixtures; Jira rejects empty text nodes).
+- [ ] **Step 2:** Run `NODE_PATH=./node_modules node tests/jira.test.js`. Expected: the new assertions fail.
+- [ ] **Step 3: Implement.** Use a small tag tokenizer (regex over `<\/?([a-z0-9]+)[^>]*>`) with a stack of open blocks and active marks. Inline text outside any block goes into an implicit paragraph. `P`/`DIV` close the current paragraph and open a new one. `LI` content's inline runs become the listItem's paragraphs. Change existing tests that asserted the old plain-text description shape to the new shape, and say which ones in your report. In `JR.fingerprint`, hash the raw HTML of the rich fields (description, enables, outOfScope, extDeps, notes, story description/ac) instead of `RM.htmlToText(...)`.
+- [ ] **Step 4:** Run `make test`. Expected: all pass.
+- [ ] **Step 5:** Commit `js/jira.js tests/jira.test.js` with the message `feat(jira): sync rich text to Jira as formatted ADF`.
