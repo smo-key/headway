@@ -6955,6 +6955,78 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
       w2.close();
     });
 }).then(() => {
+  // ---------------------------------------- Jira status, read-only (spec §6)
+  const A = window.HeadwayApp;
+  const zKey = (shift) => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'z', metaKey: true, shiftKey: !!shift, bubbles: true }));
+  if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
+  // a probe feature with one story (the document here may have none)
+  A.ai.commit('probe jira item', (s) => {
+    s.items.push({ id: 'jzProbe', num: window.RM.nextNum(s), phaseId: s.phases[0].id, feature: 'Jira probe',
+      startDay: 0, durDays: 5, stories: [{ id: 'jzProbeSt', title: 'Jira probe story', num: 9901 }] });
+    s.items = window.RM.normalizeState(window.RM.clone(s)).items;
+  });
+  const jIt = window.RM.itemById(state(), 'jzProbe');
+  const jSt = jIt.stories[0];
+  A.ai.commit('probe jira keys', (s) => {
+    s.meta.jira = s.meta.jira || {};
+    delete s.meta.jira.project;
+    const x = window.RM.itemById(s, jIt.id);
+    x.jiraKey = 'HW-501';
+    x.stories[0].jiraKey = 'HW-502';
+  });
+  click(doc.querySelector('#viewTabs [data-view="scoping"]'));
+  ok(!doc.querySelector('#hdrSprints .sc-hcell[data-col="jiraStatus"]'), 'Scoping: no Jira status column without a Jira project');
+
+  // the quiet commit saves but never becomes an undo step
+  A.ai.commitQuiet('jira status', (s) => {
+    s.meta.jira.status = { 'HW-501': { n: 'In Review', c: 'indeterminate' }, 'HW-502': { n: 'Done', c: 'done' } };
+    s.meta.jira.statusAt = new Date().toISOString();
+  });
+  ok(state().meta.jira.status['HW-501'].n === 'In Review', 'commitQuiet writes the document');
+  zKey();
+  ok(!window.RM.itemById(state(), jIt.id).jiraKey, '⌘Z after commitQuiet undoes the edit before it');
+  ok(state().meta.jira.status && state().meta.jira.status['HW-501'].n === 'In Review', '…and does not revert the status');
+  zKey(true);
+  ok(window.RM.itemById(state(), jIt.id).jiraKey === 'HW-501' && state().meta.jira.status['HW-502'].n === 'Done',
+    '⌘⇧Z brings the keys back, statuses intact');
+
+  // with a project set, Scoping shows the column
+  A.ai.commit('probe jira project', (s) => { s.meta.jira.project = 'HW'; });
+  ok(!!doc.querySelector('#hdrSprints .sc-hcell[data-col="jiraStatus"]'), 'Scoping: a Jira status column when the document has a Jira project');
+  const scPill = doc.querySelector('#rows .row.item[data-id="' + jIt.id + '"] .sc-cell[data-col="jiraStatus"] .jira-pill');
+  ok(!!scPill && scPill.textContent === 'In Review' && scPill.classList.contains('jp-prog'), 'Scoping: the feature row shows its status pill');
+
+  // detail panel: the pill sits beside the key, feature and story
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
+  click(doc.querySelector('#rows .row.item[data-id="' + jIt.id + '"] .r-num'));
+  const fPill = doc.querySelector('#panel .p-sec[data-sec="integrations"] .jira-pill');
+  ok(!!fPill && fPill.textContent === 'In Review' && fPill.parentNode.querySelector('input[data-f="jiraKey"]'),
+    'feature panel: the status pill sits next to the Jira key');
+  ok(/read-only/.test(fPill && fPill.title), 'the pill says it is read-only');
+  click(doc.querySelector('#panel [data-pst-edit="' + jSt.id + '"]'));
+  const sPill = doc.querySelector('#panel .p-sec[data-sec="st-integrations"] .jira-pill');
+  ok(!!sPill && sPill.textContent === 'Done' && sPill.classList.contains('jp-done') && sPill.parentNode.querySelector('input[data-stf="jiraKey"]'),
+    'story panel: the status pill sits next to the Jira key');
+
+  // Planning: Key and Jira columns, hidden until asked for
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
+  ok(!doc.querySelector('#hlCols i[data-plcol="jkey"]') && !doc.querySelector('#hlCols i[data-plcol="jstat"]'),
+    'Planning: Key and Jira columns are hidden by default');
+  const plPick = (re) => {
+    click(doc.querySelector('#plColsAdd'));
+    const b = Array.from(doc.querySelectorAll('#popover .menu-list button')).find(x => re.test(x.textContent.trim()));
+    ok(!!b, 'the columns menu offers ' + re);
+    if (b) click(b);
+  };
+  plPick(/^Key$/);
+  plPick(/^Jira$/);
+  const plRow = doc.querySelector('#rows .row.item[data-id="' + jIt.id + '"]');
+  ok(!!doc.querySelector('#hlCols i[data-plcol="jkey"]') && !!doc.querySelector('#hlCols i[data-plcol="jstat"]'), 'switched on, both headers show');
+  ok(plRow.querySelector('.r-jkey') && plRow.querySelector('.r-jkey').textContent === 'HW-501', 'the Key column shows the Jira key');
+  const plPill = plRow.querySelector('.r-jstat .jira-pill');
+  ok(!!plPill && plPill.textContent === 'In Review', 'the Jira column shows the status pill');
+}).then(() => {
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }).catch((e) => {

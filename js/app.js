@@ -773,16 +773,26 @@
         $('[data-m=later]', host).onclick = closeModal;
       });
   }
+  // what commitQuiet wrote is never undone: the Jira statuses ride across
+  // an undo/redo snapshot swap
+  function keepQuiet(next) {
+    var j = state.meta.jira;
+    if (!j || !j.status) return next;
+    next.meta.jira = next.meta.jira || {};
+    next.meta.jira.status = j.status;
+    next.meta.jira.statusAt = j.statusAt;
+    return next;
+  }
   function undo() {
     if (wz || !undoStack.length) return;
     redoStack.push(JSON.stringify(state));
-    state = JSON.parse(undoStack.pop());
+    state = keepQuiet(JSON.parse(undoStack.pop()));
     afterChange();
   }
   function redo() {
     if (wz || !redoStack.length) return;
     undoStack.push(JSON.stringify(state));
-    state = JSON.parse(redoStack.pop());
+    state = keepQuiet(JSON.parse(redoStack.pop()));
     afterChange();
   }
   function afterChange() {
@@ -2726,7 +2736,8 @@
     ['start', 'Start', 88, 64],
     ['deadline', 'Deadline', 88, 64],
     ['workstream', 'Workstream', 130, 80],
-    ['epic', 'Epic', 150, 80]
+    ['epic', 'Epic', 150, 80],
+    ['jiraStatus', 'Jira status', 110, 64]
   ];
   // fixed columns follow the project's feature switches; the assessment
   // column's label follows its scheme (Risk / Confidence / Priority)
@@ -2736,6 +2747,7 @@
       if (c[0] === 'risk') return RM.riskEnabled(state) || RM.riskEnabled(state, 'story');
       if (c[0] === 'priority') return RM.priorityEnabled(state);
       if (c[0] === 'workstream') return state.meta.workstreamsEnabled;
+      if (c[0] === 'jiraStatus') return !!(state.meta.jira && state.meta.jira.project);
       return true;
     }).map(function (c) {
       if (c[0] !== 'risk') return c;
@@ -2769,6 +2781,12 @@
   function priTierColor(v, kind) {
     var t = RM.PRIORITY_TIERS.indexOf(RM.priorityTier(state, v, kind));
     return t === -1 ? RM.PALETTE.neutral : RM.PRIORITY_RAMP[t];
+  }
+
+  // the read-only Jira status pill for a key ('' without a key or a status)
+  function jiraPill(key) {
+    var j = state.meta.jira || {};
+    return key && j.status && window.HeadwayJira ? HeadwayJira.statusPillHtml(j.status[key], j.statusAt) : '';
   }
 
   function riskValueLabel(v, kind) {
@@ -5531,7 +5549,8 @@
           '" tabindex="0" role="button" data-act="priority" title="' +
           esc(priChipTitle(it)) + '">' + priChipContent(it) + '</span>',
         assignees: '<span class="r-ws sc-chip" tabindex="0" role="button" data-act="asg" title="Assignees">' +
-          (avatarStack(it.assignees) || '<i class="dws">+</i>') + '</span>'
+          (avatarStack(it.assignees) || '<i class="dws">+</i>') + '</span>',
+        jiraStatus: jiraPill(it.jiraKey)
       };
       allScopeCols().forEach(function (c) {
         if (isFixedColKey(c[0])) {
@@ -5623,7 +5642,9 @@
               '" tabindex="0" role="button" data-act="deadline" title="' +
               esc('Hard deadline' + (lateP ? '\nThe item runs past its deadline' : '')) + '">' +
               (it.deadline ? esc(RM.fmtShort(RM.parseISO(it.deadline))) : '') + '</span>';
-          })()
+          })(),
+          jkey: '<span class="r-jkey" title="Jira key">' + esc(it.jiraKey || '') + '</span>',
+          jstat: '<span class="r-jstat">' + jiraPill(it.jiraKey) + '</span>'
         };
         return plColsVisible().map(function (k) { return chips[k]; }).join('');
       })()) +
@@ -5678,6 +5699,8 @@
                 esc('Story deadline' + (stLateP ? '\nThe story runs past its deadline' : '')) + '">' +
                 (st.deadline ? esc(RM.fmtShort(RM.parseISO(st.deadline))) : '') + '</span>';
             }
+            if (k === 'jkey') return '<span class="r-jkey" title="Jira key">' + esc(st.jiraKey || '') + '</span>';
+            if (k === 'jstat') return '<span class="r-jstat">' + jiraPill(st.jiraKey) + '</span>';
             // keep the column aligned even when the story scale is off
             return storyChipHtml(k, st, 'data-act') ||
               '<span class="' + (k === 'size' ? 'r-size' : k === 'dur' ? 'r-wk' : k === 'cap' ? 'r-cap'
@@ -5712,6 +5735,7 @@
                 // stories rank on their own priority scheme (never RICE)
                 if (key === 'priority' && RM.priorityEnabled(state, 'story')) return stFix(storyChipHtml('pri', st, 'data-act', ''));
                 if (key === 'duration') return stFix(storyChipHtml('dur', st, 'data-act', ''));
+                if (key === 'jiraStatus') return stFix(jiraPill(st.jiraKey));
                 if (key === 'start') {
                   return stFix('<span class="r-ws sc-chip" tabindex="0" role="button" data-act="st-startd" title="Story start">' +
                     (st.startDay != null ? esc(RM.fmtShort(RM.dayToDate(state.meta, st.startDay))) : '') + '</span>');
@@ -6367,8 +6391,8 @@
 
       sec('integrations', 'Integrations', '',
         '<label class="p-lab">Jira key</label>' +
-        '<input data-f="jiraKey" placeholder="e.g. HW-12" value="' + esc(it.jiraKey || '') +
-        '" style="width:100%" title="Jira issue key">') +
+        '<div class="p-jira"><input data-f="jiraKey" placeholder="e.g. HW-12" value="' + esc(it.jiraKey || '') +
+        '" title="Jira issue key">' + jiraPill(it.jiraKey) + '</div>') +
 
       '<datalist id="wsList"><option>Product</option><option>Data</option><option>Process</option><option>Product / Process</option><option>All</option></datalist>';
     if (window.lucide) lucide.createIcons();
@@ -6501,8 +6525,8 @@
       sec2('deps', 'Dependencies', stDeps) +
       sec2('integrations', 'Integrations',
         '<label class="p-lab">Jira key</label>' +
-        '<input data-stf="jiraKey" placeholder="e.g. HW-13" value="' + esc(st.jiraKey || '') +
-        '" style="width:100%" title="Jira issue key">');
+        '<div class="p-jira"><input data-stf="jiraKey" placeholder="e.g. HW-13" value="' + esc(st.jiraKey || '') +
+        '" title="Jira issue key">' + jiraPill(st.jiraKey) + '</div>');
     if (window.lucide) lucide.createIcons();
     var pn = $('.p-name', panel);
     if (pn) { pn.style.height = 'auto'; pn.style.height = pn.scrollHeight + 'px'; }
@@ -10854,11 +10878,13 @@
     ws: ['WS', 'Workstream', 96, 44],
     epic: ['Epic', 'Epic', 96, 44],
     start: ['Start', 'Start date', 62, 40],
-    deadline: ['Due', 'Deadline', 62, 40]
+    deadline: ['Due', 'Deadline', 62, 40],
+    jkey: ['Key', 'Jira key', 64, 40],
+    jstat: ['Jira', 'Jira status (read-only)', 84, 40]
   };
-  var PL_KEYS = ['size', 'pri', 'risk', 'dur', 'asg', 'cap', 'mult', 'ws', 'epic', 'start', 'deadline'];
+  var PL_KEYS = ['size', 'pri', 'risk', 'dur', 'asg', 'cap', 'mult', 'ws', 'epic', 'start', 'deadline', 'jkey', 'jstat'];
   // the fixed fields added later stay out of the way until asked for
-  var PL_DEFAULT_HIDDEN = ['ws', 'epic', 'start', 'deadline'];
+  var PL_DEFAULT_HIDDEN = ['ws', 'epic', 'start', 'deadline', 'jkey', 'jstat'];
   function plHidden(k) {
     return plColHide[k] != null ? !!plColHide[k] : PL_DEFAULT_HIDDEN.indexOf(k) !== -1;
   }
@@ -12047,6 +12073,7 @@
         if (!RM.riskEnabled(state) && !RM.riskEnabled(state, 'story')) offNotes.push('Risk (pick a scheme in Sizing, priority & risk)');
         if (!RM.priorityEnabled(state) && !RM.priorityEnabled(state, 'story')) offNotes.push('Priority (pick a scheme in Sizing, priority & risk)');
         if (!state.meta.workstreamsEnabled) offNotes.push('Workstream (enable in Organization)');
+        if (!(state.meta.jira && state.meta.jira.project)) offNotes.push('Jira status (set a Jira project in Jira Integration)');
         var colRows = allScopeCols().map(function (c) {
           var fixed = isFixedColKey(c[0]);
           return '<div class="su-row" data-key="' + esc(c[0]) + '">' + grip() +
@@ -14484,6 +14511,13 @@
         if (wz) { withStash(function () { aiActor = true; try { commit(label, mutate); } finally { aiActor = false; } }); return; }
         aiActor = true;
         try { commit(label, mutate); } finally { aiActor = false; }
+      },
+      // a write that is saved but never an undo step or a history entry
+      // (Jira statuses read back from Jira); label names it for the reader
+      commitQuiet: function (label, mutate) {
+        if (readOnly || wz || !state) return;
+        mutate(state);
+        afterChange();
       },
       // Auto timeline for one phase (id or name), or every real phase when
       // none is given; returns the number of changes

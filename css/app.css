@@ -3226,6 +3226,27 @@ body[data-view="planning"] #rows .r-ws-col { width: var(--pl-w-ws, 96px); flex: 
 body[data-view="planning"] #rows .r-epic-col { width: var(--pl-w-epic, 96px); flex: 0 0 var(--pl-w-epic, 96px); }
 body[data-view="planning"] #rows .r-date-col { width: var(--pl-w-start, 62px); flex: 0 0 var(--pl-w-start, 62px); }
 body[data-view="planning"] #rows .r-date-col.dl-chip { width: var(--pl-w-deadline, 62px); flex: 0 0 var(--pl-w-deadline, 62px); }
+body[data-view="planning"] #rows .r-jkey { width: var(--pl-w-jkey, 64px); flex: 0 0 var(--pl-w-jkey, 64px); }
+body[data-view="planning"] #rows .r-jstat { width: var(--pl-w-jstat, 84px); flex: 0 0 var(--pl-w-jstat, 84px); }
+
+/* ------------------------------------------------ Jira status (read-only) */
+/* the linked issue's status as Jira has it: To Do gray, In Progress blue,
+   Done green. Never clickable — Jira owns it. */
+.jira-pill {
+  display: inline-block; max-width: 100%; box-sizing: border-box;
+  font-size: 10px; font-weight: 600; line-height: 14px;
+  padding: 0 6px; border: 1px solid var(--line-2); border-radius: 4px;
+  color: var(--ink-2); background: var(--card);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  vertical-align: middle; cursor: default; user-select: none;
+}
+.jira-pill.jp-prog { color: var(--blue); background: var(--blue-soft); border-color: var(--blue-line); }
+.jira-pill.jp-done { color: var(--ok); border-color: currentColor; }
+.r-jkey, .r-jstat { display: inline-flex; align-items: center; min-width: 0; padding: 0 3px; overflow: hidden; }
+.r-jkey { font-family: var(--mono); font-size: 10px; color: var(--ink-3); white-space: nowrap; text-overflow: ellipsis; }
+.p-jira { display: flex; align-items: center; gap: 8px; }
+.p-jira input { flex: 1; min-width: 0; }
+.p-jira .jira-pill { flex: 0 1 auto; }
 
 /* ------------------------------------------------------- budget column resize */
 .hl-cols i[data-bucol] { position: relative; }
