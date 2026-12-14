@@ -783,7 +783,7 @@
   };
 
   // ------------------------------------------------------------ discover
-  // { KEY: { summary, done, status, type, typeId, subtask } | null (not
+  // { KEY: { summary, done, status, cat, type, typeId, subtask } | null (not
   // found) } — one GET per key,
   // a few in flight; a bad key must not sink the whole sync
   JR.fetchRemote = function (client, keys, onProgress) {
@@ -797,6 +797,7 @@
         var ty = iss && iss.fields && iss.fields.issuetype;
         out[key] = { summary: iss && iss.fields ? iss.fields.summary : '',
           done: !!(st && st.statusCategory && st.statusCategory.key === 'done'), status: st ? st.name : '',
+          cat: st && st.statusCategory ? st.statusCategory.key || '' : '',
           type: ty ? ty.name || '' : '', typeId: ty ? ty.id || null : null, subtask: !!(ty && ty.subtask) };
       }, function (err) {
         if (err && err.status === 404) out[key] = null; else throw err;
@@ -809,6 +810,83 @@
     var lanes = [];
     for (var l = 0; l < 4; l++) lanes.push(next());
     return Promise.all(lanes).then(function () { return out; });
+  };
+  // ---- Jira status, read-only in Headway (meta.jira.status[KEY] = { n, c })
+  // every feature and story key in the document — the filter does not apply
+  JR.linkedKeys = function (state) {
+    var out = [];
+    function add(k) { if (k && out.indexOf(k) === -1) out.push(k); }
+    (state.items || []).forEach(function (it) {
+      add(it.jiraKey);
+      (it.stories || []).forEach(function (st) { add(st.jiraKey); });
+    });
+    return out;
+  };
+  function statusOf(st) {
+    return { n: st.name || '', c: (st.statusCategory && st.statusCategory.key) || 'new' };
+  }
+  // { KEY: { n, c } | null (not found) } for every linked key, 100 per JQL
+  // search. Jira refuses a whole search naming a deleted issue (400): that
+  // batch falls back to one read per key.
+  JR.refreshStatuses = function (client, state) {
+    var out = {};
+    return chunks(JR.linkedKeys(state), 100).reduce(function (p, keys) {
+      return p.then(function () {
+        var jql = 'key in (' + keys.map(function (k) { return JSON.stringify(k); }).join(',') + ')';
+        return client.post('/rest/api/3/search/jql', { jql: jql, fields: ['status'], maxResults: 100 }).then(function (res) {
+          ((res && res.issues) || []).forEach(function (iss) {
+            var st = iss && iss.fields && iss.fields.status;
+            if (st) out[iss.key] = statusOf(st);
+          });
+        }, function (err) {
+          if (!err || err.status !== 400) throw err;
+          return JR.fetchRemote(client, keys).then(function (remote) {
+            keys.forEach(function (k) {
+              var r = remote[k];
+              out[k] = r ? { n: r.status, c: r.cat || 'new' } : null;
+            });
+          });
+        });
+      });
+    }, Promise.resolve()).then(function () { return out; });
+  };
+  // the status map after `fresh` lands: a key fresh names takes its value
+  // (null drops it), the rest keep theirs, unlinked keys fall away. Sorted,
+  // so reordering rows never reads as a change.
+  JR.mergeStatuses = function (state, fresh) {
+    var old = (state.meta.jira && state.meta.jira.status) || {}, out = {};
+    JR.linkedKeys(state).sort().forEach(function (k) {
+      var v = Object.prototype.hasOwnProperty.call(fresh, k) ? fresh[k] : old[k];
+      if (v) out[k] = { n: v.n, c: v.c };
+    });
+    return out;
+  };
+  // discovery's reads ({ KEY: remote | null }) as status entries
+  function remoteStatuses(remote) {
+    var out = {};
+    Object.keys(remote).forEach(function (k) {
+      var r = remote[k];
+      out[k] = r && r.status ? { n: r.status, c: r.cat || (r.done ? 'done' : 'new') } : null;
+    });
+    return out;
+  }
+  // write the merged map into s only when it changed; true when it did
+  JR.writeStatuses = function (s, fresh) {
+    var next = JR.mergeStatuses(s, fresh);
+    var j = s.meta.jira || {};
+    if (JSON.stringify(next) === JSON.stringify(j.status || {})) return false;
+    s.meta.jira = j;
+    j.status = next;
+    j.statusAt = new Date().toISOString();
+    return true;
+  };
+  // the read-only pill: name, colored by category; '' without a status
+  JR.statusPillHtml = function (st, at) {
+    if (!st || !st.n) return '';
+    var cls = st.c === 'done' ? 'jp-done' : st.c === 'indeterminate' ? 'jp-prog' : 'jp-todo';
+    var when = at ? ago(at) : '';
+    return '<span class="jira-pill ' + cls + '" title="' + esc('Jira status (read-only)' + (when ? ' · updated ' + when : '')) + '">' +
+      esc(st.n) + '</span>';
   };
   // the project's issue types resolved per Headway type key:
   // { byKey: { key: { name, subtask, id } }, known, notes }
@@ -1350,6 +1428,8 @@
       s.meta.jira.accounts = acc;
       s.meta.jira.accountNames = names;
     }
+    // the statuses discovery read (a missing issue drops its pill)
+    if (info && info.remote) JR.writeStatuses(s, remoteStatuses(info.remote));
   };
 
   // ------------------------------------------------------------ status
@@ -1635,7 +1715,7 @@
     if (!A || !A.ai || !A.ai.hasDoc()) return Promise.resolve(false);
     var state = A.ai.state();
     var fp = JR.autoDue(state);
-    if (!fp) return Promise.resolve(false);
+    if (!fp) return JR.autoStatus().then(function () { return false; });
     var creds = JR.credsFor(state);
     var cfg = JR.cfgFor(state);
     if (!creds.site) return Promise.resolve(false);
@@ -1650,6 +1730,7 @@
         JR.job = null;
         if (cfg.workstreams) JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams));
         else A.ai.commit('jira sync', function (s) { recordSynced(s, cfg); });
+        storeStatuses(remoteStatuses(info.remote), state.meta.title);
         JR.refreshStatus();
         return true;
       }
@@ -1660,6 +1741,35 @@
       if (root.console) console.error('Jira auto-sync failed', err);
       A.toast('Jira auto-sync failed: ' + errText(err), 'err');
       JR.refreshStatus();
+      return false;
+    });
+  };
+  // statuses land in the open document without an undo step, and only when
+  // something changed; true when they did
+  function storeStatuses(fresh, title) {
+    var A = app();
+    if (!A.ai.hasDoc()) return false;
+    var cur = A.ai.state();
+    if (cur.meta.title !== title) return false;
+    var j = cur.meta.jira || {};
+    if (JSON.stringify(JR.mergeStatuses(cur, fresh)) === JSON.stringify(j.status || {})) return false;
+    A.ai.commitQuiet('jira status', function (s) { JR.writeStatuses(s, fresh); });
+    return true;
+  }
+  // the tick's status-only refresh: auto-sync on, Jira set up, no sync
+  // running. A failure is one console line; the old values stay.
+  JR.autoStatus = function () {
+    var A = app();
+    if (!A || !A.ai || !A.ai.hasDoc() || JR.job) return Promise.resolve(false);
+    var state = A.ai.state();
+    var j = state.meta.jira || {};
+    if (!JR.autoEnabled(state) || !JR.hasCreds() || !j.project) return Promise.resolve(false);
+    var creds = JR.credsFor(state);
+    if (!creds.site || !JR.linkedKeys(state).length) return Promise.resolve(false);
+    return JR.refreshStatuses(JR.client(creds), state).then(function (fresh) {
+      return storeStatuses(fresh, state.meta.title);
+    }, function (err) {
+      if (root.console) console.warn('Jira status refresh failed: ' + errText(err));
       return false;
     });
   };

@@ -1089,6 +1089,140 @@ JR.apply(plan, client, null).then(function (result) {
     });
   });
 }).then(function () {
+  console.log('— Jira status (read-only)');
+  // refreshStatuses: every linked key, 100 per POST to the JQL search
+  var stState = RM.normalizeState({ meta: { title: 'S', jira: { project: 'HW' } }, phases: [{ id: 'p1', name: 'P' }], items: [] });
+  for (var n = 1; n <= 250; n++) {
+    stState.items.push({ id: 'i' + n, num: n, phaseId: 'p1', feature: 'F' + n, jiraKey: n <= 240 ? 'HW-' + n : null,
+      stories: n > 240 ? [{ id: 'st' + n, title: 'S' + n, num: 1000 + n, jiraKey: 'HW-' + n }] : [] });
+  }
+  stState = RM.normalizeState(stState);
+  var CATS = ['new', 'indeterminate', 'done'];
+  var posts = [];
+  var sclient = { post: function (p, b) {
+    posts.push([p, b]);
+    var keys = (b.jql.match(/HW-\d+/g) || []);
+    return Promise.resolve({ issues: keys.map(function (k) {
+      var i = parseInt(k.slice(3), 10) % 3;
+      return { key: k, fields: { status: { name: 'S' + i, statusCategory: { key: CATS[i] } } } };
+    }) });
+  } };
+  return JR.refreshStatuses(sclient, stState).then(function (map) {
+    eq(posts.length, 3, '250 linked keys → 3 POSTs');
+    ok(posts.every(function (c) { return c[0] === '/rest/api/3/search/jql'; }), 'each POST goes to /rest/api/3/search/jql');
+    eq(posts[0][1].fields, ['status'], 'only the status field is asked for');
+    eq(posts.map(function (c) { return c[1].jql.match(/HW-\d+/g).length; }), [100, 100, 50], 'batches of 100');
+    ok(/^key in \(/.test(posts[0][1].jql), 'the JQL is key in (…)');
+    eq(Object.keys(map).length, 250, 'every key comes back');
+    eq(map['HW-4'], { n: 'S1', c: 'indeterminate' }, '{ n, c } per key');
+    eq(map['HW-245'], { n: 'S2', c: 'done' }, 'story keys are covered too');
+  }).then(function () {
+    // a missing issue makes Jira refuse the whole JQL (400): that batch falls back to one GET per key
+    var bclient = {
+      post: function () { var e = new Error('An issue with key HW-9 does not exist'); e.status = 400; return Promise.reject(e); },
+      get: function (p) {
+        if (/HW-99/.test(p)) { var e = new Error('nope'); e.status = 404; return Promise.reject(e); }
+        return Promise.resolve({ fields: { summary: 'x', status: { name: 'In Review', statusCategory: { key: 'indeterminate' } } } });
+      } };
+    return JR.refreshStatuses(bclient, state).then(function (map) {
+      eq(map['HW-10'], { n: 'In Review', c: 'indeterminate' }, 'a refused batch falls back to per-key reads');
+      eq(map['HW-99'], null, '…and a missing issue reads as null');
+    });
+  }).then(function () {
+    // fetchRemote keeps the status category
+    return JR.fetchRemote({ get: function () {
+      return Promise.resolve({ fields: { summary: 'x', status: { name: 'In Review', statusCategory: { key: 'indeterminate' } } } });
+    } }, ['HW-10']).then(function (remote) {
+      eq(remote['HW-10'].cat, 'indeterminate', 'fetchRemote keeps the status category');
+    });
+  }).then(function () {
+    // applyToState stores the statuses discovery read
+    var s = RM.clone(state);
+    var none = { epicKeys: {}, itemKeys: {}, storyKeys: {} };
+    var info = { remote: { 'HW-10': { summary: 'Beta', status: 'In Review', cat: 'indeterminate', done: false }, 'HW-99': null,
+      'HW-20': { summary: 'x', status: 'Done', cat: 'done', done: true } } };
+    JR.applyToState(s, { pulls: [] }, none, info);
+    eq(s.meta.jira.status, { 'HW-10': { n: 'In Review', c: 'indeterminate' }, 'HW-20': { n: 'Done', c: 'done' } }, 'applyToState writes meta.jira.status from the remote');
+    ok(typeof s.meta.jira.statusAt === 'string' && !isNaN(Date.parse(s.meta.jira.statusAt)), '…and stamps meta.jira.statusAt');
+    s.meta.jira.statusAt = 'old';
+    JR.applyToState(s, { pulls: [] }, none, info);
+    eq(s.meta.jira.statusAt, 'old', 'nothing changed → nothing written');
+    JR.applyToState(s, { pulls: [] }, none, { remote: { 'HW-10': { status: 'Done', cat: 'done', done: true } } });
+    eq(s.meta.jira.status, { 'HW-10': { n: 'Done', c: 'done' }, 'HW-20': { n: 'Done', c: 'done' } }, 'a partial read updates its keys and keeps the rest');
+    ok(s.meta.jira.statusAt !== 'old', 'a change restamps statusAt');
+    // the fingerprint ignores statuses
+    var fp = JR.fingerprint(state);
+    var s2 = RM.clone(state);
+    s2.meta.jira.status = { 'HW-10': { n: 'Done', c: 'done' } };
+    s2.meta.jira.statusAt = '2026-12-14T00:00:00Z';
+    eq(JR.fingerprint(s2), fp, 'fingerprint is unchanged when statuses change');
+    // the pill
+    var pill = JR.statusPillHtml({ n: 'In Review', c: 'indeterminate' }, new Date().toISOString());
+    ok(pill.indexOf('In Review') !== -1 && /class="jira-pill jp-prog"/.test(pill), 'the pill shows the name with the in-progress class');
+    ok(/title="Jira status \(read-only\) · updated just now"/.test(pill), 'the pill tooltip says read-only and when');
+    ok(/jp-todo/.test(JR.statusPillHtml({ n: 'To Do', c: 'new' })) && /jp-done/.test(JR.statusPillHtml({ n: 'Done', c: 'done' })), 'To Do and Done classes');
+    eq(JR.statusPillHtml(null), '', 'no status, no pill');
+    ok(JR.statusPillHtml({ n: '<b>&', c: 'new' }).indexOf('&lt;b&gt;&amp;') !== -1, 'names are escaped');
+  }).then(function () {
+    // the auto-sync tick refreshes statuses even when nothing is due to push
+    var doc = RM.clone(state), labels = [], quiet = [], searched = 0;
+    doc.meta.jira = { project: 'HW', site: 'https://x.atlassian.net', lastSync: '2026-12-01T00:00:00Z' };
+    doc.meta.jira.syncedHash = JR.fingerprint(doc);
+    globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return RM.clone(doc); },
+      commit: function (label, fn) { labels.push(label); var s = RM.clone(doc); fn(s); doc = s; },
+      commitQuiet: function (label, fn) { quiet.push(label); var s = RM.clone(doc); fn(s); doc = s; } },
+      toast: function () {} };
+    JR.hasCreds = function () { return true; };
+    JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+    JR.fetchImpl = function (url, opts) {
+      if (opts.method === 'POST' && /\/rest\/api\/3\/search\/jql$/.test(url)) {
+        searched++;
+        var keys = JSON.parse(opts.body).jql.match(/HW-\d+/g);
+        var body = { issues: keys.map(function (k) { return { key: k, fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } }; }) };
+        return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(body)); } });
+      }
+      return Promise.reject(new Error('unexpected ' + url));
+    };
+    eq(JR.autoDue(doc), null, 'in sync: no push is due');
+    return JR.autoTick().then(function (ran) {
+      ok(ran === false, 'the tick did not sync');
+      eq(searched, 1, '…but read the statuses');
+      eq(doc.meta.jira.status && doc.meta.jira.status['HW-10'], { n: 'In Progress', c: 'indeterminate' }, 'statuses land in the document');
+      eq(labels, [], 'never through an undoable commit');
+      eq(quiet.length, 1, 'through the quiet commit');
+      return JR.autoTick();
+    }).then(function () {
+      eq(searched, 2, 'the next tick reads again');
+      eq(quiet.length, 1, '…and writes nothing when nothing changed');
+      JR.job = { progress: 'x' };
+      return JR.autoTick();
+    }).then(function () {
+      JR.job = null;
+      eq(searched, 2, 'no status read while a sync runs');
+      JR.hasCreds = function () { return false; };
+      return JR.autoTick();
+    }).then(function () {
+      eq(searched, 2, 'no status read without a Jira login');
+      JR.hasCreds = function () { return true; };
+      doc.meta.jira.auto = false;
+      return JR.autoTick();
+    }).then(function () {
+      eq(searched, 2, 'no status read with auto-sync off');
+      doc.meta.jira.auto = true;
+      JR.fetchImpl = function () { return Promise.reject(new Error('network down')); };
+      var warn = console.warn, warned = [];
+      console.warn = function () { warned.push([].slice.call(arguments).join(' ')); };
+      var before = JSON.stringify(doc.meta.jira.status);
+      return JR.autoTick().then(function () {
+        console.warn = warn;
+        ok(warned.length === 1 && /Jira status refresh failed/.test(warned[0]), 'a failed refresh is one console line');
+        eq(JSON.stringify(doc.meta.jira.status), before, '…and the old values stay');
+        JR.fetchImpl = null;
+        delete globalThis.HeadwayApp;
+      });
+    });
+  });
+}).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }, function (e) { console.error(e); process.exit(1); });

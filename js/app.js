@@ -129,7 +129,6 @@
   var deferredExternal = []; // peer envelopes held back while a drag touches their entity
   var peers = {};            // userId → presence object as read (own id / stale / other plans filtered at derive time)
   var peerByItem = {};       // itemId → [{id, name}] live peers on that row (derived from peers)
-  var peerSig = '';          // canonical string of peerByItem: chips are patched only when it changes
   var presenceOn = false;    // heartbeat armed (bundle mode, desktop only)
   var presenceTimer = null;  // next heartbeat (self-rearming timeout: the test harness caps timeouts, not intervals)
   var presenceThrottle = null; // pending selection-change write
@@ -773,16 +772,26 @@
         $('[data-m=later]', host).onclick = closeModal;
       });
   }
+  // what commitQuiet wrote is never undone: the Jira statuses ride across
+  // an undo/redo snapshot swap
+  function keepQuiet(next) {
+    var j = state.meta.jira;
+    if (!j || !j.status) return next;
+    next.meta.jira = next.meta.jira || {};
+    next.meta.jira.status = j.status;
+    next.meta.jira.statusAt = j.statusAt;
+    return next;
+  }
   function undo() {
     if (wz || !undoStack.length) return;
     redoStack.push(JSON.stringify(state));
-    state = JSON.parse(undoStack.pop());
+    state = keepQuiet(JSON.parse(undoStack.pop()));
     afterChange();
   }
   function redo() {
     if (wz || !redoStack.length) return;
     undoStack.push(JSON.stringify(state));
-    state = JSON.parse(redoStack.pop());
+    state = keepQuiet(JSON.parse(redoStack.pop()));
     afterChange();
   }
   function afterChange() {
@@ -1481,7 +1490,7 @@
   }
   function startPresence() {
     stopPresenceTimers();
-    peers = {}; peerByItem = {}; peerSig = ''; nudgedAt = {};
+    peers = {}; peerByItem = {}; nudgedAt = {};
     presenceSig = ''; presenceLastAt = 0;
     if (!window.HeadwayDesktop || typeof HeadwayDesktop.writePresence !== 'function') return;
     presenceOn = true;
@@ -1496,7 +1505,7 @@
   // it too, but this runs BEFORE the session resets, after any write in flight
   function stopPresence(dir, uid) {
     stopPresenceTimers();
-    peers = {}; peerByItem = {}; peerSig = ''; nudgedAt = {};
+    peers = {}; peerByItem = {}; nudgedAt = {};
     presenceSig = '';
     if (!dir || !window.HeadwayDesktop || typeof HeadwayDesktop.removePresence !== 'function') return Promise.resolve();
     return presenceWrite.then(function () {
@@ -1520,34 +1529,6 @@
       });
     });
     peerByItem = by;
-    var sig = JSON.stringify(by);
-    if (sig !== peerSig) { peerSig = sig; renderPresence(); }
-  }
-  // initials chips for the peers on one row (the .avatar.sm look, ringed);
-  // at most three bubbles — the last becomes +N when more are here
-  function presenceChips(itemId) {
-    var list = peerByItem[itemId] || [];
-    if (!list.length) return '';
-    var max = 3, shown = list.length > max ? max - 1 : list.length, out = '';
-    list.slice(0, shown).forEach(function (p) {
-      out += '<span class="avatar sm presence" title="' + esc(p.name + ' is here') + '" style="background:' +
-        RM.avatarColor(p.name) + '">' + esc(RM.initialsOf(p.name)) + '</span>';
-    });
-    if (list.length > shown) {
-      var rest = list.slice(shown).map(function (p) { return p.name; });
-      out += '<span class="avatar sm more presence" title="' + esc(rest.join(', ') + ' are here') + '">+' + rest.length + '</span>';
-    }
-    return out;
-  }
-  function presenceSlot(itemId) { return '<span class="r-presence">' + presenceChips(itemId) + '</span>'; }
-  // patch the chips in place — a peer moving between rows is not a document
-  // change and must not cost a full render (or disturb an edit in progress)
-  function renderPresence() {
-    $$('.row.item[data-id] .r-presence', rowsEl).forEach(function (slot) {
-      var row = slot.closest('.row');
-      var html = presenceChips(row ? row.dataset.id : '');
-      if (slot.innerHTML !== html) slot.innerHTML = html;
-    });
   }
   // a flush touches an item a peer is on: say so, once per item per minute.
   // Advisory — the write goes ahead regardless (the merge is deterministic)
@@ -2726,7 +2707,8 @@
     ['start', 'Start', 88, 64],
     ['deadline', 'Deadline', 88, 64],
     ['workstream', 'Workstream', 130, 80],
-    ['epic', 'Epic', 150, 80]
+    ['epic', 'Epic', 150, 80],
+    ['jiraStatus', 'Jira status', 110, 64]
   ];
   // fixed columns follow the project's feature switches; the assessment
   // column's label follows its scheme (Risk / Confidence / Priority)
@@ -2736,6 +2718,7 @@
       if (c[0] === 'risk') return RM.riskEnabled(state) || RM.riskEnabled(state, 'story');
       if (c[0] === 'priority') return RM.priorityEnabled(state);
       if (c[0] === 'workstream') return state.meta.workstreamsEnabled;
+      if (c[0] === 'jiraStatus') return !!(state.meta.jira && state.meta.jira.project);
       return true;
     }).map(function (c) {
       if (c[0] !== 'risk') return c;
@@ -2769,6 +2752,12 @@
   function priTierColor(v, kind) {
     var t = RM.PRIORITY_TIERS.indexOf(RM.priorityTier(state, v, kind));
     return t === -1 ? RM.PALETTE.neutral : RM.PRIORITY_RAMP[t];
+  }
+
+  // the read-only Jira status pill for a key ('' without a key or a status)
+  function jiraPill(key) {
+    var j = state.meta.jira || {};
+    return key && j.status && window.HeadwayJira ? HeadwayJira.statusPillHtml(j.status[key], j.statusAt) : '';
   }
 
   function riskValueLabel(v, kind) {
@@ -5531,7 +5520,8 @@
           '" tabindex="0" role="button" data-act="priority" title="' +
           esc(priChipTitle(it)) + '">' + priChipContent(it) + '</span>',
         assignees: '<span class="r-ws sc-chip" tabindex="0" role="button" data-act="asg" title="Assignees">' +
-          (avatarStack(it.assignees) || '<i class="dws">+</i>') + '</span>'
+          (avatarStack(it.assignees) || '<i class="dws">+</i>') + '</span>',
+        jiraStatus: jiraPill(it.jiraKey)
       };
       allScopeCols().forEach(function (c) {
         if (isFixedColKey(c[0])) {
@@ -5623,12 +5613,13 @@
               '" tabindex="0" role="button" data-act="deadline" title="' +
               esc('Hard deadline' + (lateP ? '\nThe item runs past its deadline' : '')) + '">' +
               (it.deadline ? esc(RM.fmtShort(RM.parseISO(it.deadline))) : '') + '</span>';
-          })()
+          })(),
+          jkey: '<span class="r-jkey" title="Jira key">' + esc(it.jiraKey || '') + '</span>',
+          jstat: '<span class="r-jstat">' + jiraPill(it.jiraKey) + '</span>'
         };
         return plColsVisible().map(function (k) { return chips[k]; }).join('');
       })()) +
       warnBadge(it) +
-      presenceSlot(it.id) +
       '</div>' +
       '<div class="row-lane">' + laneInner + dlHtml + '</div>' +
       '</div>');
@@ -5678,6 +5669,8 @@
                 esc('Story deadline' + (stLateP ? '\nThe story runs past its deadline' : '')) + '">' +
                 (st.deadline ? esc(RM.fmtShort(RM.parseISO(st.deadline))) : '') + '</span>';
             }
+            if (k === 'jkey') return '<span class="r-jkey" title="Jira key">' + esc(st.jiraKey || '') + '</span>';
+            if (k === 'jstat') return '<span class="r-jstat">' + jiraPill(st.jiraKey) + '</span>';
             // keep the column aligned even when the story scale is off
             return storyChipHtml(k, st, 'data-act') ||
               '<span class="' + (k === 'size' ? 'r-size' : k === 'dur' ? 'r-wk' : k === 'cap' ? 'r-cap'
@@ -5712,6 +5705,7 @@
                 // stories rank on their own priority scheme (never RICE)
                 if (key === 'priority' && RM.priorityEnabled(state, 'story')) return stFix(storyChipHtml('pri', st, 'data-act', ''));
                 if (key === 'duration') return stFix(storyChipHtml('dur', st, 'data-act', ''));
+                if (key === 'jiraStatus') return stFix(jiraPill(st.jiraKey));
                 if (key === 'start') {
                   return stFix('<span class="r-ws sc-chip" tabindex="0" role="button" data-act="st-startd" title="Story start">' +
                     (st.startDay != null ? esc(RM.fmtShort(RM.dayToDate(state.meta, st.startDay))) : '') + '</span>');
@@ -6367,8 +6361,8 @@
 
       sec('integrations', 'Integrations', '',
         '<label class="p-lab">Jira key</label>' +
-        '<input data-f="jiraKey" placeholder="e.g. HW-12" value="' + esc(it.jiraKey || '') +
-        '" style="width:100%" title="Jira issue key">') +
+        '<div class="p-jira"><input data-f="jiraKey" placeholder="e.g. HW-12" value="' + esc(it.jiraKey || '') +
+        '" title="Jira issue key">' + jiraPill(it.jiraKey) + '</div>') +
 
       '<datalist id="wsList"><option>Product</option><option>Data</option><option>Process</option><option>Product / Process</option><option>All</option></datalist>';
     if (window.lucide) lucide.createIcons();
@@ -6501,8 +6495,8 @@
       sec2('deps', 'Dependencies', stDeps) +
       sec2('integrations', 'Integrations',
         '<label class="p-lab">Jira key</label>' +
-        '<input data-stf="jiraKey" placeholder="e.g. HW-13" value="' + esc(st.jiraKey || '') +
-        '" style="width:100%" title="Jira issue key">');
+        '<div class="p-jira"><input data-stf="jiraKey" placeholder="e.g. HW-13" value="' + esc(st.jiraKey || '') +
+        '" title="Jira issue key">' + jiraPill(st.jiraKey) + '</div>');
     if (window.lucide) lucide.createIcons();
     var pn = $('.p-name', panel);
     if (pn) { pn.style.height = 'auto'; pn.style.height = pn.scrollHeight + 'px'; }
@@ -10512,15 +10506,26 @@
       } },
       state.meta.capacityEnabled ? { icon: 'zap', label: 'Auto timeline: the \u26a1 button on a phase band', disabled: true, fn: function () {} } : null,
       { sep: true },
-      // the keys work on Planning; ⌘scroll over the timeline zooms too
-      { icon: 'zoom-in', label: 'Zoom in', kbd: '⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1.2); } },
-      { icon: 'zoom-out', label: 'Zoom out', kbd: '⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1 / 1.2); } },
+    ].concat(window.__TAURI__ && window.HeadwayDesktop && window.HeadwayDesktop.zoomStep ? [
+      // whole-window zoom (desktop; a browser has its own)
+      { icon: 'zoom-in', label: 'Zoom In', kbd: '⌘+', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(1); } },
+      { icon: 'zoom-out', label: 'Zoom Out', kbd: '⌘−', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(-1); } },
+      { icon: 'scan', label: 'Actual Size (' + Math.round(window.HeadwayDesktop.zoomLevel() * 100) + '%)', kbd: '⌘0',
+        fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(0); } },
+      { sep: true }
+    ] : []).concat([
+      // the zoom items also back native macOS accelerators, which fire even
+      // with a dialog up: each guards itself like the key handler does.
+      // ⌥⌘+ / ⌥⌘− work on Planning; ⌘scroll over the timeline zooms too; the
+      // items act where the zoom cluster shows (Planning, Budgeting)
+      { icon: 'zoom-in', label: 'Zoom timeline in', kbd: '⌥⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1.2); } },
+      { icon: 'zoom-out', label: 'Zoom timeline out', kbd: '⌥⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1 / 1.2); } },
       { icon: 'crosshair', label: 'Scroll to today', fn: goToday },
       { sep: true },
     ].concat(themeMenuItems())
       // macOS lost the native File menu (its actions moved to the app menu) —
       // keep the start page reachable from View there
-      .concat(isMacDesktop ? [{ sep: true }, { icon: 'house', label: 'Start page', fn: showStart }] : []))).filter(Boolean);
+      .concat(isMacDesktop ? [{ sep: true }, { icon: 'house', label: 'Start page', fn: showStart }] : [])))).filter(Boolean);
   }
 
   var openMenuName = null;
@@ -10854,11 +10859,13 @@
     ws: ['WS', 'Workstream', 96, 44],
     epic: ['Epic', 'Epic', 96, 44],
     start: ['Start', 'Start date', 62, 40],
-    deadline: ['Due', 'Deadline', 62, 40]
+    deadline: ['Due', 'Deadline', 62, 40],
+    jkey: ['Key', 'Jira key', 64, 40],
+    jstat: ['Jira', 'Jira status (read-only)', 84, 40]
   };
-  var PL_KEYS = ['size', 'pri', 'risk', 'dur', 'asg', 'cap', 'mult', 'ws', 'epic', 'start', 'deadline'];
+  var PL_KEYS = ['size', 'pri', 'risk', 'dur', 'asg', 'cap', 'mult', 'ws', 'epic', 'start', 'deadline', 'jkey', 'jstat'];
   // the fixed fields added later stay out of the way until asked for
-  var PL_DEFAULT_HIDDEN = ['ws', 'epic', 'start', 'deadline'];
+  var PL_DEFAULT_HIDDEN = ['ws', 'epic', 'start', 'deadline', 'jkey', 'jstat'];
   function plHidden(k) {
     return plColHide[k] != null ? !!plColHide[k] : PL_DEFAULT_HIDDEN.indexOf(k) !== -1;
   }
@@ -12047,6 +12054,7 @@
         if (!RM.riskEnabled(state) && !RM.riskEnabled(state, 'story')) offNotes.push('Risk (pick a scheme in Sizing, priority & risk)');
         if (!RM.priorityEnabled(state) && !RM.priorityEnabled(state, 'story')) offNotes.push('Priority (pick a scheme in Sizing, priority & risk)');
         if (!state.meta.workstreamsEnabled) offNotes.push('Workstream (enable in Organization)');
+        if (!(state.meta.jira && state.meta.jira.project)) offNotes.push('Jira status (set a Jira project in Jira Integration)');
         var colRows = allScopeCols().map(function (c) {
           var fixed = isFixedColKey(c[0]);
           return '<div class="su-row" data-key="' + esc(c[0]) + '">' + grip() +
@@ -13305,7 +13313,7 @@
       '<b>Sizes in weeks</b> — XS 2d · S 1w · M 2w · L 4w · XL 8w; the risk buffer uses the same scale (panel), shown as one duration<br>' +
       '<b>Rows</b> — drag the left pane to reorder / move phase (auto-order can re-sort by start) · right-click for insert/delete · chips cycle on click<br>' +
       '<b>Links</b> — drag a bar’s edge circles onto another row (left = depends ON it, right = dependency FOR it; Esc cancels) · click an arrow, Delete removes · orange = critical path<br>' +
-      '<b>Timeline</b> — drag empty space to pan · <span class="kbd">⌘+</span> / <span class="kbd">⌘−</span> or <span class="kbd">⌘scroll</span> zoom · click a capacity cell to toggle a holiday week; single dates + sprint numbering (e.g. S1 = Sep 7) in Settings<br>' +
+      '<b>Timeline</b> — drag empty space to pan · <span class="kbd">⌥⌘+</span> / <span class="kbd">⌥⌘−</span> or <span class="kbd">⌘scroll</span> zoom · click a capacity cell to toggle a holiday week; single dates + sprint numbering (e.g. S1 = Sep 7) in Settings<br>' +
       '<b>Availability row</b> — people available per week (fractional when hours dip); flags weeks with too much concurrent work<br>' +
       '<b>Resources panel</b> — bottom, resizable/collapsible; hours per person per week (default = the project full-time week) — click a cell to type, drag to fill; drag the grip to reorder people<br>' +
       '<b>Auto</b> — dependency-ordered, capacity-aware schedule; locked items and those excluded from Auto stay put<br>' +
@@ -14485,6 +14493,13 @@
         aiActor = true;
         try { commit(label, mutate); } finally { aiActor = false; }
       },
+      // a write that is saved but never an undo step or a history entry
+      // (Jira statuses read back from Jira); label names it for the reader
+      commitQuiet: function (label, mutate) {
+        if (readOnly || wz || !state) return;
+        mutate(state);
+        afterChange();
+      },
       // Auto timeline for one phase (id or name), or every real phase when
       // none is given; returns the number of changes
       autoTimelineNow: function (phase) {
@@ -14614,11 +14629,19 @@
       return;
     }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-    // ⌘+ / ⌘- (Ctrl on other platforms, numpad too) zoom the Planning
-    // timeline instead of the page; never while a dialog is open
-    if (mod && !e.altKey && view === 'planning' && modalHost.hidden) {
-      var zIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
-      var zOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
+    // ⌘+ / ⌘− / ⌘0 (Ctrl on other platforms, numpad too) zoom the whole
+    // desktop window, in any view; a browser keeps its own page zoom.
+    // ⌥⌘+ / ⌥⌘− zoom the Planning timeline — with ⌥ held e.key is a
+    // symbol, so go by e.code. Never while a dialog is open.
+    if (mod && !e.altKey && window.__TAURI__ && window.HeadwayDesktop && modalHost.hidden) {
+      var aIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
+      var aOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
+      var aReset = e.key === '0' || e.code === 'Numpad0';
+      if (aIn || aOut || aReset) { e.preventDefault(); window.HeadwayDesktop.zoomStep(aIn ? 1 : aOut ? -1 : 0); return; }
+    }
+    if (mod && e.altKey && view === 'planning' && modalHost.hidden) {
+      var zIn = e.code === 'Equal' || e.code === 'NumpadAdd';
+      var zOut = e.code === 'Minus' || e.code === 'NumpadSubtract';
       if (zIn || zOut) { e.preventDefault(); zoomBy(zIn ? 1.2 : 1 / 1.2); return; }
     }
     if (mod && e.key.toLowerCase() === 'a' && (view === 'planning' || view === 'scoping')) {
