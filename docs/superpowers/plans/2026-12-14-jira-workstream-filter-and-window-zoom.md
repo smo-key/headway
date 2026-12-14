@@ -259,3 +259,24 @@
 - [ ] **Step 2:** Remove the chips and any dead code and CSS only they used. Keep the heartbeat (`sendPresence`/`presenceTouch`) and the flush nudge.
 - [ ] **Step 3:** Run `make test`. Expected: all pass.
 - [ ] **Step 4:** Commit with the message `fix(planning): drop presence chips from rows (they shifted columns)`.
+
+### Task 10: Drag stories between features on the timeline (spec §8)
+
+**Files:** `js/app.js`: `startStoryBarDrag` / `stBarDragMove` / `stBarDragEnd` (~9808-9850), the drag dispatch (~9579, ~9651), `strowMove` / `strowEnd` (~9939-9990); `css/app.css` (only if the feature-row drop highlight needs a rule; existing tokens only). Test: `tests/smoke.test.js`.
+
+**Interfaces:**
+- Reuse the `strow` reorder machinery (indicator, target computation, commit) rather than duplicating it. Factor `storyDropTarget(clientY) -> { toItemId, beforeStId|null, y } | null` and `commitStoryMove(fromItemId, stId, toItemId, beforeStId)`, used by both the row drag and the bar drag.
+- `drag.kind === 'stbar'` gains `axis: null|'x'|'y'`, decided once past 5 px. `'y'` switches to reorder behaviour: no time change, the bar is not moved horizontally, and an indicator is shown.
+
+- [ ] **Step 1: Write failing smoke tests** (pointer events on `[data-stbar]`):
+  - Vertical drag from story S (feature A) to between two stories of expanded feature B → S is in B at that position, `startDay`/`durDays` unchanged, and one undo restores it to A.
+  - Vertical drag onto collapsed feature C's row → S is C's last story.
+  - Horizontal drag → `startDay` changes and the parent is unchanged (today's behaviour).
+  - A mostly-diagonal drag with `|dx| > |dy|` at the threshold → time move.
+  - Resize handle drag vertically → still a resize, no reparent.
+  - Left-pane story-row drag onto collapsed feature C → appended to C.
+  - Escape during a vertical drag → nothing changes.
+- [ ] **Step 2:** Run `NODE_PATH=./node_modules node tests/smoke.test.js`. Expected: the new tests fail.
+- [ ] **Step 3:** Implement per spec §8.
+- [ ] **Step 4:** Run `make test`. Expected: all pass.
+- [ ] **Step 5:** Commit with the message `feat(planning): drag story bars vertically to move them between features`.

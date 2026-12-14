@@ -234,3 +234,23 @@ The user asked to remove the "<name> is here" presence avatars from Planning
 rows, because they push the columns over. Remove the row chips (the
 `presenceSlot` on Planning rows and the CSS only they use). The presence
 heartbeat and its other uses stay.
+
+## 8. Addendum (2026-12-14): drag stories between features on the timeline
+
+**Why.** Dragging a story bar on the Planning timeline is always a sideways move
+in time. The user wants to reorder stories and move them to other features by
+dragging, easily.
+
+**Behaviour (approved by the user)**
+- **Direction lock** on a story bar's body drag: once the pointer moves past a
+  small threshold (about 5 px), the dominant axis picks the mode for the rest of
+  the drag. Mostly vertical means reorder: move the story to another feature or
+  position, with a drop indicator line, and keep its dates. Mostly horizontal
+  means move in time, as today. Edge resize handles stay time-only.
+- Reorder targets: between story rows of any expanded feature, and **onto a
+  collapsed (or story-less) feature's row**, which appends the story as that
+  feature's last story. The same collapsed-feature target is added to the
+  existing left-pane story-row drag (`strow`).
+- A moved story keeps its dates and follows its new feature's workstream and epic,
+  the same as the existing row drag. It is one undo step ("move story").
+- Escape cancels, as other drags do.
