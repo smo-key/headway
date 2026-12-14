@@ -776,16 +776,6 @@
   // an undo/redo snapshot swap. So do the last-sent records (meta.jira.sent):
   // they describe what Jira holds, and an undo across a sync must not make
   // the next sync re-send what Jira already has (or overwrite its edits).
-  // a field is being edited: a focused input / textarea / select or rich
-  // editor, or anything focused in the detail panel
-  function fieldBusy() {
-    var ae = document.activeElement;
-    if (!ae || ae === document.body) return false;
-    if (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable) return true;
-    if (ae.closest && ae.closest('[contenteditable="true"]')) return true;
-    var panel = document.getElementById('panel');
-    return !!(panel && panel.contains(ae));
-  }
   function keepQuiet(next) {
     if (state.jiraStatus) next.jiraStatus = RM.clone(state.jiraStatus);
     var j = state.meta.jira;
@@ -795,6 +785,35 @@
     }
     return next;
   }
+  // text being typed where render() would replace it: a focused text-like
+  // input, textarea, select or rich editor in the rendered views (panel,
+  // rows, headers, view bodies). Buttons, checkboxes, the assistant drawer,
+  // dialogs, menus and the static topbar / row filter never count.
+  var NON_TEXT_INPUTS = /^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/i;
+  var QUIET_SAFE = '#aiDrawer, #modalHost, #popover, #topbar, #filterCell';
+  function fieldBusy() {
+    var ae = document.activeElement;
+    if (!ae || ae === document.body || !ae.closest) return false;
+    var text = ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' ||
+      (ae.tagName === 'INPUT' && !NON_TEXT_INPUTS.test(ae.type || 'text')) ||
+      ae.isContentEditable || !!ae.closest('[contenteditable="true"]');
+    return text && !ae.closest(QUIET_SAFE);
+  }
+  // a quiet write refused while busy waits here (one slot, the latest wins)
+  // and lands as soon as the field is left or the drag ends
+  var quietPending = null;
+  function flushQuietSoon() {
+    if (!quietPending) return;
+    setTimeout(function () {
+      if (!quietPending || readOnly || wz || !state || drag || fieldBusy()) return;
+      var held = quietPending;
+      quietPending = null;
+      if (held.title !== state.meta.title) return; // another document is open now
+      held.fn(state);
+      afterChange();
+    }, 0);
+  }
+  document.addEventListener('focusout', flushQuietSoon, true);
   function undo() {
     if (wz || !undoStack.length) return;
     redoStack.push(JSON.stringify(state));
@@ -1206,6 +1225,7 @@
   // envelopes held back during a drag land once every drag-end handler ran —
   // pointer-up, a cancelled pointer, or an Escape that ended the drag
   function drainDeferred() {
+    flushQuietSoon(); // a held quiet write (Jira statuses) lands with the drag's end too
     if (!deferredExternal.length) return;
     setTimeout(function () {
       if (drag || wz || !deferredExternal.length) return;
@@ -14573,11 +14593,13 @@
       },
       // a write that is saved but never an undo step or a history entry
       // (Jira statuses read back from Jira); label names it for the reader.
-      // It re-renders, so it waits (returns false, writes nothing) while a
-      // drag runs or a field is being edited — the caller retries later.
+      // It re-renders, so while a drag runs or text is being typed it is
+      // held (returns false, nothing written yet) and lands when the field
+      // is left or the drag ends; a later held write replaces it.
       commitQuiet: function (label, mutate) {
         if (readOnly || wz || !state) return false;
-        if (drag || fieldBusy()) return false;
+        if (drag || fieldBusy()) { quietPending = { fn: mutate, title: state.meta.title }; return false; }
+        quietPending = null;
         mutate(state);
         afterChange();
         return true;

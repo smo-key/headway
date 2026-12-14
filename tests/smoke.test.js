@@ -7122,11 +7122,28 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
     const stored = await window.HeadwayJira.refreshAfterSync(fake, state().meta.title);
     ok(stored === false, 'the status store reports not-stored while a panel field is focused');
     ok(keyInp.isConnected && keyInp.value === 'HW-50' && doc.activeElement === keyInp, '…and the input keeps its node, half-typed text and focus');
-    ok(JSON.stringify(state().jiraStatus) === before, '…and nothing was written');
-    ok(A.ai.commitQuiet('jira status', () => {}) === false, 'commitQuiet refuses while a panel field is focused');
+    ok(JSON.stringify(state().jiraStatus) === before, '…and nothing was written yet');
+    // R1: the held write lands once the field is left, the typed value kept
     keyInp.value = 'HW-501';
     keyInp.blur();
-    ok(A.ai.commitQuiet('jira status', () => {}) === true, '…and writes again once the field is left');
+    await new Promise((r) => setTimeout(r, 30));
+    ok(state().jiraStatus.status['HW-501'].n === 'Blocked', 'the held status write lands when the field is left');
+    const keyInp2 = doc.querySelector('#panel input[data-f="jiraKey"]');
+    ok(!!keyInp2 && keyInp2.value === 'HW-501', '…and the Jira key input shows its value');
+    // a focused button in the panel is not typing: writes go straight through
+    const pBtn = doc.querySelector('#panel button');
+    pBtn.focus();
+    ok(doc.activeElement === pBtn && A.ai.commitQuiet('jira status', (s) => { s.jiraStatus.status['HW-501'] = { n: 'In Review', c: 'indeterminate' }; }) === true,
+      'a focused panel button does not hold a quiet write');
+    pBtn.blur();
+    // the assistant's compose box keeps focus after a send: not a field render() replaces
+    click(doc.querySelector('#btnAI'));
+    const aiIn = doc.querySelector('#aiDrawer #aiInput');
+    aiIn.focus();
+    ok(doc.activeElement === aiIn && A.ai.commitQuiet('jira status', (s) => { s.jiraStatus.at = 'ai-probe'; }) === true && state().jiraStatus.at === 'ai-probe',
+      'with the AI input focused a quiet status write lands at once');
+    click(doc.querySelector('#aiDrawer #aiClose'));
+    if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
   }
   click(doc.querySelector('#panel [data-pst-edit="' + jSt.id + '"]'));
   const sPill = doc.querySelector('#panel .p-sec[data-sec="st-integrations"] .jira-pill');
@@ -7314,6 +7331,19 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
     window.dispatchEvent(new window.MouseEvent('pointercancel', { bubbles: true }));
     ok(!bar('dg_s').classList.contains('dragging'), 'a pointercancel during a vertical drag leaves no .dragging bar');
     ok(!doc.querySelector('.drop-indicator') && snapStories() === snap0, '…removes the indicator and changes nothing');
+
+    // R1: a quiet write during a drag is held and lands at the drag's end
+    layout();
+    y = rowTop(sRowSel) + 10;
+    let heldOk = null, midAt = null;
+    dragFrom(bar('dg_s'), 500, y, 900, y + 2, () => {
+      heldOk = window.HeadwayApp.ai.commitQuiet('jira status', (s) => { s.jiraStatus = { status: (s.jiraStatus && s.jiraStatus.status) || {}, at: 'drag-probe' }; });
+      midAt = state().jiraStatus && state().jiraStatus.at;
+    });
+    ok(heldOk === false && midAt !== 'drag-probe', 'a quiet write during a drag is held (nothing written mid-drag)');
+    await new Promise((r) => setTimeout(r, 30));
+    ok(state().jiraStatus && state().jiraStatus.at === 'drag-probe', '…and lands when the drag ends');
+    undo(); // the time move
 
     // left-pane story row dropped on a collapsed feature: appended there
     layout();

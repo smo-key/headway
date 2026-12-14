@@ -134,7 +134,9 @@ their original type forever.
   automatic run plans type changes but does not apply them, and they alone do not
   count as something to do. Its record keeps the type last sent, so the change
   stays planned. The status button then reads "Issue type changes waiting — sync
-  to apply". A manual sync (the dialog, or the AI tool after its preview) applies them.
+  to apply". That is read from the document (a linked issue whose last-sent type
+  differs from the type its mapping resolves to now, using the project names the
+  last sync recorded in `meta.jira.typeNames`), so every machine sees it. A manual sync (the dialog, or the AI tool after its preview) applies them.
 - A story retyped out of sub-task nesting loses its parent in the move, so it is
   tied back to its feature with a Relates link, as a new non-sub-task story is.
 
@@ -190,6 +192,12 @@ Headway since the last sync, and reads back nothing except Done (as today).
   in Jira are never removed.
 - **Sprint:** an issue is moved only when its Headway sprint number differs from
   the recorded one.
+  A story is placed only by its own dates (sub-tasks follow their parent); one
+  without them is unscheduled, not in its feature's sprint. An issue whose record
+  says Headway placed it in a sprint and which is now unscheduled moves to the
+  backlog (`POST /rest/agile/1.0/backlog/issue`, batches of 50; the record says
+  no sprint only after success). No record, or a record with no sprint: left
+  where Jira has it. Auto-sync makes these moves too.
 - **Issue type (Task 5):** an issue is re-typed only when the resolved type
   differs from the recorded `type`. A type changed by hand in Jira survives. With
   no record, use Task 5's rule (compare to Jira's actual type).

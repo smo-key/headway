@@ -141,9 +141,10 @@ ok(plan.links.some(function (l) { return l.story && l.blockerId === 's2' && l.bl
 eq(plan.people, { total: 2, unresolved: ['Bob Stone'] }, 'people summary names who did not match');
 eq(plan.sprints.create, [{ num: 2, name: 'Sprint 2', start: '2026-08-10', end: '2026-08-23' }], 'a Headway sprint with no Jira sprint is created');
 eq(plan.sprints.assign.map(function (a) { return a.ref.kind + ':' + a.ref.id + '→' + a.num + (a.sprintId ? '#' + a.sprintId : ''); }),
-  ['feature:a→1#501', 'story:s2→1#501', 'feature:b→2', 'feature:d→1#501'],
-  'scheduled features are placed; sub-task stories follow their parent; the Bug story (not a subtask) is placed by its feature’s day; the milestone is skipped');
-eq(plan.counts, { create: 4, update: 4, link: 2, pull: 1, missing: 1, done: 2, retype: 0, sprintsCreate: 1, sprintAssign: 4 }, 'counts summarise the plan');
+  ['feature:a→1#501', 'feature:b→2', 'feature:d→1#501'],
+  'scheduled features are placed; sub-task stories follow their parent; the date-less Bug story (not a subtask) is unscheduled, not in its feature’s sprint; the milestone is skipped');
+eq(plan.counts, { create: 4, update: 4, link: 2, pull: 1, missing: 1, done: 2, retype: 0, sprintsCreate: 1, sprintAssign: 3, sprintBacklog: 0 }, 'counts summarise the plan');
+eq(plan.sprints.backlog, [], 'no record of a sprint placement: nothing goes to the backlog');
 eq(JR.keysOf(state, cfg), ['HW-20', 'HW-10', 'HW-99', 'HW-30'], 'keysOf lists every linked key except milestones');
 var planNoBoard = JR.plan(state, cfg, { remote: info.remote, types: info.types, startField: null, accounts: {}, board: null });
 eq(planNoBoard.sprints, null, 'no board, no sprint work');
@@ -319,9 +320,9 @@ JR.apply(plan, client, null).then(function (result) {
   eq(sprintCreate[0][2].originBoardId, 7, 'on the project’s board');
   ok(/^2026-08-10T/.test(sprintCreate[0][2].startDate) && /^2026-08-23T/.test(sprintCreate[0][2].endDate), 'with Headway’s sprint dates');
   var moves = calls.filter(function (c) { return /\/rest\/agile\/1.0\/sprint\/\d+\/issue$/.test(c[1]); }).map(function (c) { return c[1].replace(/.*sprint\//, '') + ':' + c[2].issues.join(','); }).sort();
-  eq(moves, ['501/issue:HW-101,HW-20,HW-30', '777/issue:HW-10'], 'issues land in the matching existing sprint and the newly created one');
+  eq(moves, ['501/issue:HW-101,HW-30', '777/issue:HW-10'], 'issues land in the matching existing sprint and the newly created one');
   eq(result.sprintsCreated, 1, 'sprint created count');
-  eq(result.sprintAssigned, 4, 'sprint placement count');
+  eq(result.sprintAssigned, 3, 'sprint placement count');
   eq(result.created, 4, 'created count');
   eq(result.updated, 4, 'updated count');
   eq(result.errors, [], 'no errors');
@@ -1120,7 +1121,6 @@ JR.apply(plan, client, null).then(function (result) {
         return reply(200, {});
       };
       ok(!!JR.autoDue(doc), 'setup: the mapping change makes auto-sync due');
-      JR.pendingRetypes = {};
       return JR.autoTick().then(function (ran) {
         ok(ran === true, 'the tick ran');
         eq(puts, [], 'auto-sync applies no type change');
@@ -1128,6 +1128,10 @@ JR.apply(plan, client, null).then(function (result) {
         eq(doc.meta.jira.sent['HW-10'].type, 'Story', 'the recorded type is unchanged');
         eq(JR.autoDue(doc), null, 'the tick does not come back for it');
         eq([JR.status(doc).kind, JR.status(doc).label], ['dirty', 'Issue type changes waiting — sync to apply'], 'the status says type changes wait for a sync');
+        // another machine (or this one after a restart) sees it from the document alone
+        var elsewhere = JSON.parse(JSON.stringify(doc));
+        eq(JR.status(elsewhere).label, 'Issue type changes waiting — sync to apply', 'a fresh status on the same document still says type changes wait');
+        eq(JR.typesWaiting(elsewhere, JR.cfgOf(elsewhere, {})), 1, 'typesWaiting counts the one held issue');
         // a field change alongside: that is sent, the type still waits
         RM.itemById(doc, 'b').feature = 'Beta 9';
         return JR.autoTick();
@@ -1148,6 +1152,15 @@ JR.apply(plan, client, null).then(function (result) {
         eq(puts, [['/rest/api/3/issue/HW-10', { fields: { issuetype: { id: '13' } } }]], 'a manual sync applies the type change');
         eq(doc.meta.jira.sent['HW-10'].type, 'Bug', 'the retype is recorded');
         ok(JR.status(doc).kind === 'clean', 'nothing waits afterwards');
+        eq(JR.typesWaiting(JSON.parse(JSON.stringify(doc)), JR.cfgOf(doc, {})), 0, '…on any machine');
+        eq(doc.meta.jira.typeNames && doc.meta.jira.typeNames.feature, { want: 'Bug', name: 'Bug' }, 'the sync records the resolved type names');
+        // a mapping the project resolves to another name is not a waiting change
+        var fb = JSON.parse(JSON.stringify(doc));
+        fb.meta.jira.typeNames.feature = { want: 'Bug', name: 'Defect' };
+        fb.meta.jira.sent['HW-10'].type = 'Defect';
+        eq(JR.typesWaiting(fb, JR.cfgOf(fb, {})), 0, 'a resolved fallback name (Bug → Defect) matching the record waits for nothing');
+        RM.itemTypes(fb).forEach(function (t) { if (t.key === 'feature') t.jira = 'Story'; });
+        eq(JR.typesWaiting(fb, JR.cfgOf(fb, {})), 1, '…while a later mapping change does');
         eq(searches, 1, 'a manual sync reads the statuses once after it committed');
         eq(doc.jiraStatus.status && doc.jiraStatus.status['HW-10'], { n: 'In Review', c: 'indeterminate' }, '…so the pill is current');
         eq(doc.meta.jira.lastCounts.retyped, 1, 'lastCounts keeps the retype count');
@@ -1294,6 +1307,80 @@ JR.apply(plan, client, null).then(function (result) {
         eq(JSON.stringify(doc.jiraStatus.status), before, '…and the old values stay');
         JR.fetchImpl = null;
         delete globalThis.HeadwayApp;
+      });
+    });
+  });
+}).then(function () {
+  console.log('— unscheduled issues and the backlog (R3)');
+  var bState = RM.normalizeState({
+    meta: { title: 'B', timelineStart: '2026-07-27', numWeeks: 20, weeksPerSprint: 2, sprintAnchor: '2026-07-27', sprintAnchorNum: 1,
+      itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Story' },
+        { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Task' }],
+      hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story'] }] },
+      jira: { project: 'HW', pushStories: true, sprints: true } },
+    phases: [{ id: 'p1', name: 'P' }],
+    items: [{ id: 'f', num: 1, phaseId: 'p1', feature: 'Feat', jiraKey: 'HW-1', startDay: 0, durDays: 10,
+      stories: [{ id: 'x', num: 2, title: 'No dates', type: 'story', jiraKey: 'HW-2' },
+        { id: 'y', num: 3, title: 'Never placed', type: 'story', jiraKey: 'HW-3' }] },
+      { id: 'g', num: 4, phaseId: 'p1', feature: 'Unscheduled feature', jiraKey: 'HW-4', stories: [] }]
+  });
+  var bTypes = JR.resolveTypes([{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' }], bState);
+  function bInfo() {
+    var remote = {};
+    ['HW-1', 'HW-2', 'HW-3', 'HW-4'].forEach(function (k) { remote[k] = { summary: k, done: false }; });
+    return { remote: remote, types: bTypes, startField: null, accounts: {}, notes: [],
+      board: { id: 9, name: 'B', sprints: [{ id: 501, name: 'Sprint 1', startDate: '2026-07-27T00:00:00.000Z', endDate: '2026-08-09T23:59:00.000Z' }] } };
+  }
+  var bCfg = JR.cfgOf(bState, {});
+  bCfg.sprints = true;
+  var p0 = JR.plan(bState, bCfg, bInfo());
+  eq(p0.sprints.assign.map(function (a) { return a.ref.kind + ':' + a.ref.id; }), ['feature:f'], 'a date-less story under a scheduled feature plans no sprint placement');
+  eq(p0.sprints.backlog, [], 'with no record, nothing goes to the backlog (Jira keeps where it was put by hand)');
+  // records from an earlier sync: HW-2 and HW-4 were placed in sprint 3 by Headway
+  var s1 = RM.clone(bState);
+  function rec(owner, sprint) { return { owner: owner, f: {}, labels: [], type: owner.indexOf('story') === 0 ? 'Task' : 'Story', sprint: sprint }; }
+  s1.meta.jira.sent = { 'HW-1': rec('feature:f', 1), 'HW-2': rec('story:x', 3), 'HW-3': rec('story:y', null), 'HW-4': rec('feature:g', 3) };
+  var p1 = JR.plan(s1, bCfg, bInfo());
+  eq(p1.sprints.backlog.map(function (b) { return b.key; }), ['HW-2', 'HW-4'], 'a story and a feature Headway placed in a sprint, now unscheduled, move to the backlog');
+  eq(p1.counts.sprintBacklog, 2, 'counted');
+  ok(p1.updates.some(function (u) { return u.key === 'HW-2'; }) && p1.updates.some(function (u) { return u.key === 'HW-4'; }), 'each has an update entry for its record');
+  function bClient(fail) {
+    var calls = [];
+    return { calls: calls,
+      get: function () { return Promise.resolve({}); },
+      put: function () { return Promise.resolve(null); },
+      post: function (path, body) {
+        calls.push([path, body]);
+        if (path === '/rest/agile/1.0/backlog/issue' && fail) { var e = new Error('backlog refused'); e.status = 400; return Promise.reject(e); }
+        return Promise.resolve({});
+      } };
+  }
+  var c1 = bClient(false);
+  return JR.apply(p1, c1, null).then(function (r1) {
+    var bl = c1.calls.filter(function (c) { return c[0] === '/rest/agile/1.0/backlog/issue'; });
+    eq(bl.map(function (c) { return c[1]; }), [{ issues: ['HW-2', 'HW-4'] }], 'one POST to /rest/agile/1.0/backlog/issue with the keys');
+    eq(r1.backlogged, 2, 'result.backlogged');
+    eq([r1.sent['HW-2'].sprint, r1.sent['HW-4'].sprint], [null, null], 'after success the records say no sprint');
+    var s2 = RM.clone(s1); JR.applyToState(s2, p1, r1, null);
+    eq(JR.plan(s2, bCfg, bInfo()).sprints.backlog, [], 'the next sync moves nothing');
+    var c2 = bClient(true);
+    return JR.apply(JR.plan(s1, bCfg, bInfo()), c2, null).then(function (r2) {
+      eq([r2.sent['HW-2'] && r2.sent['HW-2'].sprint, r2.sent['HW-4'] && r2.sent['HW-4'].sprint], [3, 3], 'a refused move keeps the recorded sprint (retried next sync)');
+      ok(r2.errors.some(function (e) { return /Backlog: backlog refused/.test(e); }), '…and is an error line');
+    }).then(function () {
+      // batches of 50
+      var many = RM.clone(s1);
+      many.items[1].stories = [];
+      for (var i = 0; i < 60; i++) {
+        many.items[0].stories.push({ id: 'z' + i, num: 100 + i, title: 'Z' + i, type: 'story', jiraKey: 'HW-' + (100 + i) });
+        many.meta.jira.sent['HW-' + (100 + i)] = rec('story:z' + i, 2);
+      }
+      many = RM.normalizeState(many);
+      var info = bInfo();
+      many.items[0].stories.forEach(function (st) { info.remote[st.jiraKey] = { summary: st.jiraKey, done: false }; });
+      var c3 = bClient(false);
+      return JR.apply(JR.plan(many, bCfg, info), c3, null).then(function () {
+        eq(c3.calls.filter(function (c) { return c[0] === '/rest/agile/1.0/backlog/issue'; }).map(function (c) { return c[1].issues.length; }), [50, 12], 'backlog moves go in batches of 50');
       });
     });
   });

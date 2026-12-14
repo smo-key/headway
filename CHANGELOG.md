@@ -22,6 +22,7 @@ Format: short sections, bullets, one bold title per notable change —
 - **Jira is the source of truth once an issue is synced**: a sync sends only the fields you changed in Headway since the last sync, so edits made in Jira stay. Labels added in Jira are kept. Only Done is read back. The first sync after upgrading sends everything once.
 - **Issue-type changes reach Jira**: change a type's Jira mapping (Setup → Hierarchy) and a manual sync moves the linked issues to the new type. Auto-sync never changes issue types; the Jira button says when type changes are waiting.
 - **Rich formatting in Jira descriptions**: bold, italics, lists and links in descriptions, acceptance criteria and the other text fields arrive formatted in Jira, under real headings. Each synced project shows "Changes since the last sync" once after upgrading, and that sync reformats its issues.
+- **Jira sprints follow Headway's schedule**: a story without its own dates is no longer put in its feature's sprint. An issue Headway had placed in a sprint that is now unscheduled moves back to the backlog; issues placed in Jira by hand are left alone.
 - **No presence chips on Planning rows**: the initials of others on a row no longer shift the row's columns. The toast when someone else is editing the row you picked stays.
 
 ## 1.1.2 — 2026-10-07

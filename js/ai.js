@@ -816,8 +816,8 @@
       if (dryRun) return preview;
       if (plan.notes && plan.notes.length) preview.notes = plan.notes;
       if (plan.people && plan.people.unresolved.length) preview.peopleNotInJira = plan.people.unresolved;
-      if (plan.sprints) preview.sprints = { create: plan.sprints.create.map(function (sp) { return sp.name; }), place: plan.sprints.assign.length };
-      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done && !c.retype) { preview.nothingToSync = true; return preview; }
+      if (plan.sprints) preview.sprints = { create: plan.sprints.create.map(function (sp) { return sp.name; }), place: plan.sprints.assign.length, toBacklog: plan.sprints.backlog.length };
+      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.done && !c.retype) { preview.nothingToSync = true; return preview; }
       return JR.apply(plan, client).then(function (result) {
         A.ai.commit('jira sync', function (s) {
           JR.applyToState(s, plan, result, info);
@@ -827,12 +827,11 @@
           if (JR.lastCountsOf) s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
           JR.recordSynced(s, cfg);
         });
-        if (JR.pendingRetypes) delete JR.pendingRetypes[cfg.docKey];
         var keys = {};
         plan.features.forEach(function (f) { if (f.key) keys['#' + f.num] = f.key; });
         var after = JR.refreshAfterSync ? JR.refreshAfterSync(client, state.meta.title, A) : Promise.resolve();
         return after.then(function () { return { ok: true, project: cfg.project, workstreams: cfg.workstreams || 'all', created: result.created, updated: result.updated, retyped: result.retyped || 0, linked: result.linked,
-          sprintsCreated: result.sprintsCreated || 0, placedInSprints: result.sprintAssigned || 0,
+          sprintsCreated: result.sprintsCreated || 0, placedInSprints: result.sprintAssigned || 0, movedToBacklog: result.backlogged || 0,
           readBack: plan.pulls.length, newKeys: keys, errors: result.errors }; });
       });
     });
