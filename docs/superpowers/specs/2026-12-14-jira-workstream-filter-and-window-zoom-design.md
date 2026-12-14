@@ -101,3 +101,31 @@ dragging on the timeline stays accurate at 150%.
 
 **Also update:** CHANGELOG/README shortcut lists wherever ⌘+ / ⌘− are
 documented as timeline zoom.
+
+## 3. Addendum (2026-12-14): issue-type changes on resync
+
+**Why.** The user asked that when they change the Jira type mapping for features
+or stories (Setup → item types → Jira name), a resync moves the already-linked
+Jira issues to the new type. Today, updates strip `issuetype` and old issues keep
+their original type forever.
+
+**Behaviour (controller rulings, made mid-execution; reported to the user)**
+- Discovery also reads each linked issue's current type (`fields=summary,status,issuetype`).
+- The plan lists a type change when a linked feature/story's resolved Jira type
+  (`typeName`) differs from the issue's current type. It ignores case. Epics and
+  milestones are never retyped.
+- **Standard ↔ standard type** (neither one is a sub-task): first try the plain
+  edit (`PUT /rest/api/3/issue/{key}` with `fields.issuetype: { id }`). Jira
+  allows it when both types share a workflow and field configuration.
+- **When that is rejected, or the change crosses the sub-task boundary**
+  (Story → Sub-task or back): use Jira Cloud's bulk move API
+  (`POST /rest/api/3/bulk/issues/move`, async; poll `GET /rest/api/3/bulk/queue/{taskId}`).
+  Let Jira infer field and status defaults, and give the parent key when the
+  target is a sub-task. This needs the Jira "Make bulk changes" global permission.
+- **A failed type change** is an error line in the sync result ("HW-12: could
+  not change type Story → Task: …"). It never aborts the rest of the sync.
+- **The preview** shows the count ("N issue types to change") and lists each
+  change (`KEY title: Old → New`).
+- The workstream filter applies: only in-scope issues are retyped.
+- Type changes run before field updates, so the update uses fields valid for
+  the new type.

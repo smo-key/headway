@@ -130,3 +130,32 @@
   - ⌥⌘+ zooms only the timeline.
   - Export a PNG at 150%: same size as at 100%.
 - [ ] **Step 7:** Commit `src-tauri/capabilities/default.json js/desktop.js js/app.js tests/smoke.test.js README.md CHANGELOG.md` with the message `feat(desktop): whole-app zoom on ⌘+/⌘−/⌘0; timeline zoom moves to ⌥⌘`.
+
+### Task 5: Change issue types on resync (spec §3)
+
+**Files:**
+- Modify: `js/jira.js`: `JR.fetchRemote` (~493; add `issuetype` to fields, store `type: name`, `typeId`, `subtask`), `JR.resolveTypes` (~517; also keep each resolved type's `id`), `JR.plan` (feature + story update branches), `JR.apply` (a new step before "updates"), `JR.syncModal` preview + result summary
+- Modify: `js/ai.js` `syncJira` preview (add `retype` list)
+- Test: `tests/jira.test.js`
+
+**Interfaces:**
+- Consumes: Task 2's `JR.inScope` scoping (only in-scope work is retyped).
+- Produces:
+  - `info.remote[KEY]` gains `type` (name), `typeId`, `subtask` (boolean).
+  - `info.types.byKey[key]` gains `id`.
+  - `plan.retypes: [{ kind: 'feature'|'story', id, key, title, from, to, toId, toSubtask, fromSubtask, parentKey|null }]`; `plan.counts.retype`.
+  - `result.retyped` (count) in apply's result. Failures are pushed to `result.errors` as `KEY + ' ' + title + ': could not change type ' + from + ' → ' + to + ': ' + errText(err)`.
+
+- [ ] **Step 1: Write failing tests** in `tests/jira.test.js` with the fake client:
+  - `retype planned`: the remote says HW-10 is type `Task` and the item's type resolves to `Story` → one `plan.retypes` entry `{ key: 'HW-10', from: 'Task', to: 'Story' }`, and `plan.counts.retype === 1`.
+  - `same type, different case → no retype`.
+  - `remote without type info (older fetch) → no retype`.
+  - `out of filter → no retype` (with `cfg.workstreams` excluding the item).
+  - `apply standard↔standard`: the fake client records `PUT /rest/api/3/issue/HW-10` with body `{ fields: { issuetype: { id: <toId> } } }` before any other PUT to HW-10, and `result.retyped === 1`.
+  - `apply falls back to bulk move`: the fake PUT for the type rejects with 400 → the client gets `POST /rest/api/3/bulk/issues/move` whose `targetToSourcesMapping` has key `'HW,' + toId` (plus `',' + parentKey` when `toSubtask`) containing `issueIdsOrKeys: ['HW-10']`, then `GET /rest/api/3/bulk/queue/<taskId>` until `status: 'COMPLETE'`.
+  - `sub-task boundary goes straight to bulk move`: `fromSubtask !== toSubtask` → no PUT with issuetype, only the bulk move.
+  - `failed bulk move is an error line, sync continues`: other updates still run, and `result.errors` contains `could not change type`.
+- [ ] **Step 2:** Run `NODE_PATH=./node_modules node tests/jira.test.js`. Expected: the new assertions fail.
+- [ ] **Step 3: Implement.** The bulk-move body is `{ sendBulkNotification: false, targetToSourcesMapping: { '<PROJECT>,<typeId>[,<parentKey>]': { inferClassificationDefaults: true, inferFieldDefaults: true, inferStatusDefaults: true, inferSubtaskTypeDefault: true, issueIdsOrKeys: [key] } } }`. The response is `{ taskId }`. Poll the queue every 1s, for at most 60s, until `status` is `COMPLETE` (check `failedAccessibleIssues` / `invalidOrInaccessibleIssueCount` for per-issue failure) or `FAILED`/`DEAD`/`CANCELLED`. If you have web access, check the request shape against developer.atlassian.com ("Bulk move issues"); if it differs, follow the docs and note it in your report. `parentKey` for a story is its feature's Jira key (known after creates). Run retypes after creates and before updates, and report progress as `'Changing type ' + i + ' of ' + n + '…'`. In the preview, add `line(c.retype, 'issue type' + (c.retype === 1 ? '' : 's') + ' to change')` and `list('Issue types to change', plan.retypes.map(r => r.key + ' ' + r.title + ': ' + r.from + ' → ' + r.to))` (ES5). Add the retype count to the "nothing to sync" checks (`!c.retype`). In the summary line, report `N issue types changed`.
+- [ ] **Step 4:** Run `make test`. Expected: all pass.
+- [ ] **Step 5:** Commit `js/jira.js js/ai.js tests/jira.test.js` with the message `feat(jira): resync changes issue types when the type mapping changes`.
