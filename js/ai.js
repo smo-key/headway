@@ -371,6 +371,9 @@
       var st = JR.status(state);
       out.status = st.label; out.linked = st.linked; out.total = st.total;
     }
+    // a login tied to another site is not a connection for this project
+    var problem = JR && JR.loginProblem ? JR.loginProblem(state) : null;
+    if (problem) { out.connected = false; out.loginProblem = problem; }
     out.canSync = !!(out.connected && out.project);
     return out;
   }

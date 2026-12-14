@@ -20,7 +20,7 @@ Format: short sections, bullets, one bold title per notable change —
 
 ### Changed
 
-- **Your Jira login only goes to its own site**: the login saved on this machine now remembers the site it is for, and Headway never sends it to a different site named by a project (sync, status refresh and the assistant refuse and say which sites differ). A login saved before this asks you to press Test connection in Setup → Jira once.
+- **Your Jira login only goes to its own site**: the login on this machine remembers which Jira site it is for, and Headway never sends it to a different site named by a project. When they differ (or a login saved before this has no site yet), the Jira button turns to "Jira login needs attention", auto-sync pauses with one notice, and the Jira menu, the Sync dialog and Setup → Jira offer **Use my Jira login with <site>** — one click confirms it. Editing your email or token never switches the site; Test connection says "Test and use with <site>" when it would. If you work with projects on two Jira sites, you confirm once each time you switch between them.
 - **Timeline zoom moves to ⌥⌘+ / ⌥⌘−** (Ctrl+Alt on Windows), so ⌘+ / ⌘− can zoom the window. It works on Planning and Budgeting. ⌘scroll over the timeline still zooms it.
 - **Jira is the source of truth once an issue is synced**: a sync sends only the fields you changed in Headway since the last sync, so edits made in Jira stay. Labels added in Jira are kept. Only Done is read back. The first sync after upgrading sends everything once.
 - **Issue-type changes reach Jira**: change a type's Jira mapping (Setup → Hierarchy) and a manual sync moves the linked issues to the new type. Auto-sync never changes issue types; the Jira button says when type changes are waiting.

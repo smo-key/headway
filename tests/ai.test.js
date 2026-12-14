@@ -906,9 +906,15 @@ function readJiraTests() {
       ['read_jira', 'sync_jira'].forEach(function (tool) {
         var msg = null;
         try { AI.runTool(tool, tool === 'read_jira' ? { issue: 'HW-1' } : { dryRun: true }, A); } catch (e) { msg = e.message; }
-        eq(msg, 'This project points at evil.example.com but your Jira login is for x.atlassian.net — update Setup → Jira', tool + ' refuses a document site that is not the login\'s');
+        eq(msg, 'This project points at evil.example.com but your Jira login is for x.atlassian.net — choose “Use my Jira login with evil.example.com” (Jira menu, Sync dialog or Setup → Jira) to switch it', tool + ' refuses a document site that is not the login\'s');
       });
       eq(calls.length, 0, '…and nothing is sent');
+      var js = AI.runTool('get_project', {}, A).jira;
+      eq([js.connected, js.canSync], [false, false], 'get_project: not connected, cannot sync while the login is for another site');
+      ok(/Use my Jira login with evil\.example\.com/.test(js.loginProblem || ''), '…and loginProblem carries the message');
+      st.meta.jira.site = 'https://x.atlassian.net';
+      js = AI.runTool('get_project', {}, A).jira;
+      ok(js.connected && js.canSync && !('loginProblem' in js), 'the same site: connected, no loginProblem');
       st.meta.jira.site = 'https://X.atlassian.net/';
       return AI.runTool('read_jira', { issue: 'HW-1' }, A).then(function (r2) {
         eq(r2.key, 'HW-1', 'the same site written differently still works');
