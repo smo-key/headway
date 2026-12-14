@@ -1958,6 +1958,7 @@ JR.apply(plan, client, null).then(function (result) {
   ok(/Notes/.test(descText(JR.plan(fsL, fcfg, fmInfo()).features[0].fields)), '…and a cut built-in section keeps its full text in the description');
   eq([JR.fieldValue('date', '1'), JR.fieldValue('date', 'soon'), JR.fieldValue('date', '2026-09-01'), JR.fieldValue('date', 'Sep 1, 2026'), JR.fieldValue('date', '1 September 2026')],
     [undefined, undefined, '2026-09-01', '2026-09-01', '2026-09-01'], 'dates: ISO or a month name with a year, nothing looser');
+  eq([JR.fieldValue('date', '2026-02-31'), JR.fieldValue('date', 'Feb 31, 2026')], [undefined, undefined], 'impossible dates are rejected');
   eq(JR.mappedFieldIds(fs0, FMF).sort(), ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_4', 'customfield_5'], 'the Jira fields a sync reads back are the mapped candidates');
   // no match in options -> stays in the description
   var fsN = fmState(); fsN.items[0].custom.cRisk = 'Catastrophic';
@@ -2067,6 +2068,19 @@ JR.apply(plan, client, null).then(function (result) {
     fsK.items[0].stories[0].ac = '<p>New AC</p>';
     var uK = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull)).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
     ok(uK && uK.fields.customfield_1 && uK.fields.description && /New AC/.test(JR.adfToText(uK.fields.description)), 'a Headway AC edit then goes to the field and the kept section');
+    ok(fsK.meta.jira.sent['HW-2'].held && fsK.meta.jira.sent['HW-2'].held.indexOf('customfield_1') !== -1, 'held fields are marked in the record');
+    fsK.items[0].stories[0].ac = '';
+    var uC = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull)).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+    ok(!uC || !('customfield_1' in uC.fields), 'clearing a field Headway never wrote sends no null (Jira’s value stays)');
+    fsK.items[0].stories[0].ac = '<p>Mine</p>';
+    var pM = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull));
+    return JR.apply(pM, cK, null).then(function (rM) {
+      JR.applyToState(fsK, pM, rM, null);
+      ok((fsK.meta.jira.sent['HW-2'].held || []).indexOf('customfield_1') === -1, 'once Headway writes the field it is no longer held');
+      fsK.items[0].stories[0].ac = '';
+      var uC2 = JR.plan(fsK, JR.cfgOf(fsK, {}), withRemote(fmInfo(), rFull)).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+      ok(uC2 && uC2.fields.customfield_1 === null, '…and clearing it then clears Jira');
+    });
   }).then(function () {
   fsR.meta.jira.sent = { 'HW-2': u2.record, 'HW-1': p0.updates.filter(function (u) { return u.key === 'HW-1'; })[0].record };
   var p1b = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo());

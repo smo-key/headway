@@ -500,10 +500,17 @@
     if (kind === 'date') {
       // ISO (a time part is dropped), or a month name with a 4-digit year
       var m = /^(\d{4})-(\d{2})-(\d{2})(T.*)?$/.exec(txt);
-      if (m) return +m[2] >= 1 && +m[2] <= 12 && +m[3] >= 1 && +m[3] <= 31 ? m[1] + '-' + m[2] + '-' + m[3] : undefined;
+      // round-trips through Date, so 2026-02-31 is refused rather than rolled over
+      if (m) {
+        var di = new Date(+m[1], +m[2] - 1, +m[3]);
+        return di.getFullYear() === +m[1] && di.getMonth() === +m[2] - 1 && di.getDate() === +m[3] ? m[1] + '-' + m[2] + '-' + m[3] : undefined;
+      }
       if (!/\b\d{4}\b/.test(txt) || !/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\b/i.test(txt)) return undefined;
-      var d = new Date(txt.replace(/(\d+)(st|nd|rd|th)\b/, '$1'));
-      return isNaN(d.getTime()) ? undefined : RM.fmtISO(d);
+      var clean = txt.replace(/(\d+)(st|nd|rd|th)\b/, '$1');
+      var d = new Date(clean);
+      if (isNaN(d.getTime())) return undefined;
+      var day = /(^|\D)(\d{1,2})(?!\d)/.exec(clean.replace(/\b\d{4}\b/, ''));
+      return day && +day[2] !== d.getDate() ? undefined : RM.fmtISO(d);
     }
     if (kind === 'list') {
       var l = txt.split(/[,;]+/).map(function (x) { return x.trim().replace(/\s+/g, '-'); }).filter(Boolean);
@@ -751,7 +758,8 @@
         if (prev && prev.f && prev.f[k] === f[k]) return;
         // an empty mapped field clears only a value Headway sent before:
         // what Jira has there otherwise is Jira's
-        if (all[k] === null && !(prev && prev.f && prev.f[k] && prev.f[k] !== NULL_HASH)) return;
+        // nor one only held as a baseline (Headway never wrote it: record.held)
+        if (all[k] === null && (!(prev && prev.f && prev.f[k] && prev.f[k] !== NULL_HASH) || (prev.held || []).indexOf(k) !== -1)) return;
         entry.fields[k] = all[k];
       });
       entry.labelOps = {
@@ -788,6 +796,7 @@
     }
     function holdMapped(entry, prev, ctx, r) {
       var keep = (ctx.keep || []).slice(), any = false;
+      var heldNow = ((prev && prev.held) || []).slice();
       Object.keys(ctx.own || {}).forEach(function (k) {
         if (!(k in entry.fields) || (prev && prev.f && k in prev.f)) return;
         var vals = r && r.values, known = !!vals && Object.prototype.hasOwnProperty.call(vals, k);
@@ -797,6 +806,7 @@
         delete entry.fields[k];
         entry.caughtF = entry.caughtF || {};
         entry.caughtF[k] = entry.record.f[k];
+        if (heldNow.indexOf(k) === -1) heldNow.push(k);
         any = true;
         if (same) return;
         var bucket = known ? held : unread;
@@ -816,6 +826,7 @@
         entry.descBack = {};
         keep.forEach(function (k) { entry.descBack[k] = true; });
       }
+      if (heldNow.length) entry.record.held = heldNow;
       entry.changed = !!(Object.keys(entry.fields).length || entry.labelOps.add.length || entry.labelOps.remove.length);
       if (any) plan.catchUps.push(entry.key);
       return any;
@@ -1976,6 +1987,8 @@
         if (!took || !u.record) return;
         var rec = { owner: u.record.owner, f: shallow((u.prev && u.prev.f) || {}), labels: took.labels,
           keep: u.record.keep || (u.prev && u.prev.keep) || undefined,
+          // fields held as a baseline, until Headway writes a value to them
+          held: (u.record.held || (u.prev && u.prev.held) || []).filter(function (k) { return !(k in took.fields) || took.fields[k] === null; }),
           type: retypeFailed[u.key] ? ((u.prev && u.prev.type) || null) : u.record.type, sprint: sprintOf(u) };
         // fields Jira already had as Headway wants them
         Object.keys(u.caughtF || {}).forEach(function (k) { if (u.caughtF[k]) rec.f[k] = u.caughtF[k]; });
@@ -1985,6 +1998,8 @@
         // by Jira: an older parent hash (from sub-task days) must not stand
         // in for it, so the next sync sends it
         if (u.parentHeld) delete rec.f.parent;
+        if (!rec.held.length) delete rec.held;
+        if (!rec.keep) delete rec.keep;
         result.sent[u.key] = rec;
       });
     }
@@ -3022,7 +3037,7 @@
       '<div class="m-hint">Each Headway field goes into the Jira field of the same name when the project has one (rich text, text, number, ' +
       'select, date or labels fields) and the issue type’s screen shows it. Without one, the built-in sections stay in the description; ' +
       'your own columns are not sent unless you pick Description section. ' +
-      'Changing a row sends that field once on the next sync.' + (cat ? '' : ' Test the connection or sync once to list this site’s fields.') + '</div>' +
+      'Changing a row fills that field on the next sync where it’s empty in Jira.' + (cat ? '' : ' Test the connection or sync once to list this site’s fields.') + '</div>' +
       '<table class="hol-table jr-fields"><thead><tr><th>Headway field</th><th>In Jira</th></tr></thead><tbody>' +
       JR.mappableFields(st).map(function (hw) {
         var cur = map[hw.key] || 'auto';
