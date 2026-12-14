@@ -1213,6 +1213,48 @@
     appVersion: '' // filled asynchronously below
   };
 
+  // ------------------------------------------------------- window zoom
+  // Whole-app zoom (⌘+ / ⌘− / ⌘0) is the webview's native zoom, so pointer
+  // math and exports are untouched. The level is per machine, not per
+  // document.
+  var HD = window.HeadwayDesktop;
+  HD.ZOOM_STEPS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+  HD.ZOOM_KEY = 'headway-zoom-v1';
+  function snapZoom(v) {
+    v = +v;
+    if (!isFinite(v) || v <= 0) return 1;
+    return HD.ZOOM_STEPS.reduce(function (best, s) {
+      return Math.abs(s - v) < Math.abs(best - v) ? s : best;
+    }, 1);
+  }
+  HD.zoomLevel = function () {
+    var raw = null;
+    try { raw = localStorage.getItem(HD.ZOOM_KEY); } catch (e) { /* storage optional */ }
+    return raw == null ? 1 : snapZoom(raw);
+  };
+  HD.setZoom = function (level) {
+    level = snapZoom(level);
+    return Promise.resolve().then(function () {
+      return window.__TAURI__.webview.getCurrentWebview().setZoom(level); // a missing API rejects, never throws
+    }).then(function () {
+      try { localStorage.setItem(HD.ZOOM_KEY, String(level)); } catch (e) { /* storage optional */ }
+      if (HD.syncMenu) HD.syncMenu(); // the native View menu shows the level
+      return level;
+    });
+  };
+  // dir: 1 in, -1 out, 0 back to 100%; clamps at both ends
+  HD.zoomStep = function (dir) {
+    var cur = HD.zoomLevel(), i = HD.ZOOM_STEPS.indexOf(cur);
+    var next = dir === 0 ? 1 : HD.ZOOM_STEPS[Math.max(0, Math.min(HD.ZOOM_STEPS.length - 1, i + (dir > 0 ? 1 : -1)))];
+    return HD.setZoom(next).catch(function (err) {
+      if (app()) app().toast('Could not zoom: ' + ((err && err.message) || err), 'err');
+      return cur;
+    });
+  };
+  if (HD.zoomLevel() !== 1) {
+    HD.setZoom(HD.zoomLevel()).catch(function () { /* stays at 100% */ });
+  }
+
   // back to the window: the project folder may have been renamed or moved
   // while we were away (a peer's rename arrives through the sync client)
   window.addEventListener('focus', function () {
