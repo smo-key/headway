@@ -262,6 +262,36 @@ async function main() {
   eq(opened.doc.items.filter((it) => it.id === idB)[0].notes, 'sibling on open', 'assembled doc reflects the merge');
   eq(opened.doc.items.length, fixture.items.length, 'no duplicate item from the sibling');
   eq(opened.warnings, [], 'no warnings');
+  // an EMPTY conflict sibling (OneDrive leaves 0-byte copies) has nothing to
+  // merge: once the retry ladder gives up it is removed quietly, as long as
+  // its canonical shard is there
+  tauri.files.set(sibPath, '');
+  opened = await HD.openBundle(MARKER);
+  ok(!tauri.files.has(sibPath), 'an empty conflict sibling is removed on open');
+  eq(opened.warnings, [], '…without a "could not be read" warning');
+  ok(tauri.files.has(canonPath), '…and the canonical shard is untouched');
+  // the same empty copy arriving through the watcher
+  tauri.files.set(sibPath, '   \n');
+  await tauri.emitPaths(sibPath, 'create');
+  await tick(); await tick();
+  ok(!tauri.files.has(sibPath), 'an empty sibling that arrives later is removed too');
+  eq(HD.bundleWarnings(), [], '…without a warning');
+  // empty, but no canonical shard beside it: keep it and warn (something is off)
+  const orphanPath = DIR + '/plans/' + pid + '/items/zz-no-such-item-OMC-HOST.json';
+  tauri.files.set(orphanPath, '');
+  opened = await HD.openBundle(MARKER);
+  ok(tauri.files.has(orphanPath), 'an empty file without its canonical shard is kept');
+  eq(opened.warnings.length, 1, '…and still warned about');
+  tauri.files.delete(orphanPath);
+  // an empty CANONICAL shard is never removed (only -COMPUTERNAME siblings)
+  const canonText = tauri.files.get(canonPath);
+  const emptyCanon = DIR + '/plans/' + pid + '/items/zz-empty.json';
+  tauri.files.set(emptyCanon, '');
+  opened = await HD.openBundle(MARKER);
+  ok(tauri.files.has(emptyCanon), 'an empty canonical-looking shard is kept');
+  tauri.files.delete(emptyCanon);
+  eq(tauri.files.get(canonPath), canonText, 'canonical text unchanged throughout');
+  opened = await HD.openBundle(MARKER);
   // removeShard refuses the canonical
   let refused = null;
   await HD.removeShard(DIR, 'plans/' + pid + '/items/' + idB + '.json').catch((e) => { refused = e; });

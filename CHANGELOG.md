@@ -7,6 +7,12 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
+## Unreleased
+
+### Fixed
+
+- **No more "file(s) in the project folder could not be read" for empty OneDrive copies**: OneDrive sometimes leaves an empty conflict copy (ending in your computer's name) beside a file in the project folder. It holds nothing, so Headway now removes it quietly instead of warning on every open.
+
 ## 1.1.3 — 2026-12-14
 
 ### New

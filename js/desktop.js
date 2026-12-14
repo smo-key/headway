@@ -224,6 +224,33 @@
       try { return JSON.parse(text); } catch (e) { return null; }
     });
   }
+  // OneDrive sometimes leaves a 0-byte conflict copy (<id>-<COMPUTERNAME>.json)
+  // beside an entity shard. Still empty after the retry ladder, it has
+  // nothing to merge: remove it quietly — only when it sits in a plan's
+  // entity folder and its canonical <id>.json is right there. Resolves true
+  // when it was removed (the caller then skips the warning).
+  function dropEmptySibling(path, err) {
+    if (!err || err.message !== 'empty file') return Promise.resolve(false);
+    var m = /^(.*\/plans\/[^/]+\/[^/]+\/)([^/]+)\.json$/.exec(String(path));
+    if (!m) return Promise.resolve(false);
+    // every "<id>-<SUFFIX>" split whose suffix looks like a computer name
+    // (upper case, may itself contain "-"): the canonical is the one that exists
+    var stem = m[2], cands = [];
+    for (var i = stem.indexOf('-'); i > 0; i = stem.indexOf('-', i + 1)) {
+      if (/^[A-Z0-9][A-Z0-9_-]*$/.test(stem.slice(i + 1))) cands.push(m[1] + stem.slice(0, i) + '.json');
+    }
+    function tryNext(k) {
+      if (k >= cands.length) return Promise.resolve(false);
+      return fs.exists(cands[k]).then(function (there) {
+        if (!there) return tryNext(k + 1);
+        return fs.readTextFile(path).then(function (text) {
+          if (String(text).trim()) return false; // it filled in meanwhile: the next read handles it
+          return fs.remove(path).then(function () { delete lastShardJson[path]; return true; });
+        });
+      });
+    }
+    return tryNext(0).catch(function () { return false; });
+  }
   // A sync client fires the event before the bytes are all there — an empty
   // or half-written shard is retried on the reload ladder; still bad after
   // the last attempt → null + warning. A missing file is null, no warning.
@@ -240,8 +267,10 @@
         if (attempt < RELOAD_RETRY_MS.length) {
           return wait(RELOAD_RETRY_MS[attempt]).then(function () { return readJsonRetry(path, attempt + 1); });
         }
-        warn(path, err);
-        return null;
+        return dropEmptySibling(path, err).then(function (dropped) {
+          if (!dropped) warn(path, err);
+          return null;
+        });
       }, function () { warn(path, err); return null; });
     });
   }
