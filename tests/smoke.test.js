@@ -4397,7 +4397,7 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(/\.r-name-txt,\s*\.st-title-txt\s*\{[^}]*user-select:\s*none/.test(cssT), 'title spans never select text (a selected word would hijack the row drag)');
 }
 
-// ---------------------------------------------------------------- ⌘B / ⌘I in rich editors
+// ---------------------------------------------------------------- ⌘B / ⌘I / ⌘U in rich editors
 {
   click(doc.querySelector('#viewTabs [data-view="planning"]'));
   const hostK = [...doc.querySelectorAll('#rows .row.item')].map(r => state().items.find(i => i.id === r.dataset.id)).find(i => i && !i.milestone);
@@ -4412,6 +4412,9 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(ev.defaultPrevented && calls[calls.length - 1] === 'bold', '⌘B in a rich editor bolds');
   ev = key(ed, 'i', { ctrlKey: true });
   ok(ev.defaultPrevented && calls[calls.length - 1] === 'italic', 'Ctrl+I in a rich editor italicises');
+  ev = key(ed, 'u', { metaKey: true });
+  ok(ev.defaultPrevented && calls[calls.length - 1] === 'underline', '⌘U in a rich editor underlines');
+  ok(doc.querySelector('#panel .wz [data-wzc="underline"]'), 'rich editor toolbar has an Underline button');
   const n = calls.length;
   ev = key(ed, 'b', {});
   ok(!ev.defaultPrevented && calls.length === n, 'a plain b just types');

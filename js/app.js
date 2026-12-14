@@ -2371,6 +2371,7 @@
       '<div class="wz-bar">' +
       btn('bold', 'Bold', '<b>B</b>') +
       btn('italic', 'Italic', '<i>I</i>') +
+      btn('underline', 'Underline', '<u>U</u>') +
       btn('insertUnorderedList', 'Bullet list', '<i data-lucide="list"></i>') +
       btn('insertOrderedList', 'Numbered list', '<i data-lucide="list-ordered"></i>') +
       '</div>' +
@@ -2389,16 +2390,17 @@
     if (ed) { ed.focus(); document.execCommand(b.dataset.wzc); }
   });
 
-  // ⌘B / ⌘I (Ctrl on Windows/Linux) bold / italic inside any rich editor —
+  // ⌘B / ⌘I / ⌘U (Ctrl on Windows/Linux) bold / italic / underline inside any rich editor —
   // the desktop webview has no Format menu, so the shortcut has to be ours
   document.addEventListener('keydown', function (e) {
     if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
     var k = e.key.toLowerCase();
-    if (k !== 'b' && k !== 'i') return;
+    var cmd = { b: 'bold', i: 'italic', u: 'underline' }[k];
+    if (!cmd) return;
     var ed = e.target.closest && e.target.closest('[contenteditable="true"]');
     if (!ed || ed.classList.contains('sc-name') || ed.classList.contains('st-name')) return; // plain-text titles
     e.preventDefault();
-    document.execCommand(k === 'b' ? 'bold' : 'italic');
+    document.execCommand(cmd);
   });
 
   // typing "- " or "1. " at the start of a line in any rich editor starts a
@@ -8982,6 +8984,7 @@
     scFmtBar.innerHTML =
       '<button type="button" tabindex="-1" data-scfmt="bold" title="Bold"><b>B</b></button>' +
       '<button type="button" tabindex="-1" data-scfmt="italic" title="Italic"><i>I</i></button>' +
+      '<button type="button" tabindex="-1" data-scfmt="underline" title="Underline"><u>U</u></button>' +
       '<button type="button" tabindex="-1" data-scfmt="insertUnorderedList" title="Bullet list"><i data-lucide="list"></i></button>' +
       '<button type="button" tabindex="-1" data-scfmt="insertOrderedList" title="Numbered list"><i data-lucide="list-ordered"></i></button>';
     // pointerdown is swallowed so the editor keeps focus and selection

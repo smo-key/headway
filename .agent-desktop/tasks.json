@@ -1,1 +1,1 @@
-{"version":1,"tasks":[{"id":"term-mt8xuyg2-1","name":"Start app (dev)","kind":"terminal","command":"npm run dev","cwd":null}]}
+{"version":1,"tasks":[{"id":"term-mt8xuyg2-1","name":"Start app (dev)","kind":"terminal","command":"npm run dev","cwd":null},{"id":"term-mullpua3-1","name":"Release","kind":"agent","command":null,"cwd":null,"prompt":"/release"}]}
