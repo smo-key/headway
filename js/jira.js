@@ -1558,6 +1558,258 @@
     return Math.round(h / 24) + ' days ago';
   }
 
+  // ------------------------------------------------------------ read (the assistant's read_jira tool)
+  // Read-only: searches and issue reads, never a write. Self-contained so the
+  // sync code above stays untouched.
+  var ADF_LISTS = { bulletList: 1, orderedList: 1, taskList: 1 };
+  var ADF_INLINE = { text: 1, hardBreak: 1, mention: 1, emoji: 1, status: 1, date: 1, inlineCard: 1 };
+  function adfIsInline(n) { return !!(n && ADF_INLINE[n.type]); }
+  function adfInline(nodes) {
+    return (nodes || []).map(function (n) {
+      if (!n) return '';
+      var a = n.attrs || {};
+      if (n.type === 'text') {
+        var s = n.text || '', href = null;
+        (n.marks || []).forEach(function (m) {
+          if (m.type === 'code') s = '`' + s + '`';
+          else if (m.type === 'strong') s = '**' + s + '**';
+          else if (m.type === 'em') s = '*' + s + '*';
+          else if (m.type === 'strike') s = '~~' + s + '~~';
+          else if (m.type === 'link' && m.attrs && m.attrs.href) href = m.attrs.href;
+        });
+        if (href && href !== n.text) s += ' (' + href + ')';
+        return s;
+      }
+      if (n.type === 'hardBreak') return '\n';
+      if (n.type === 'mention') { var nm = String(a.text || a.id || ''); return nm.charAt(0) === '@' ? nm : '@' + nm; }
+      if (n.type === 'emoji') return a.text || a.shortName || '';
+      if (n.type === 'status') return '[' + (a.text || '') + ']';
+      if (n.type === 'date') return a.timestamp ? new Date(+a.timestamp).toISOString().slice(0, 10) : '';
+      if (n.type === 'inlineCard') return a.url || '';
+      return n.content ? adfInline(n.content) : '';
+    }).join('');
+  }
+  function adfList(n, depth) {
+    var lines = [], pad = new Array(depth + 1).join('  '), num = +((n.attrs || {}).order) || 1;
+    (n.content || []).forEach(function (item) {
+      if (ADF_LISTS[item.type]) { lines = lines.concat(adfList(item, depth + 1)); return; }
+      var marker = n.type === 'orderedList' ? (num++) + '. ' : n.type === 'taskList' ? ((item.attrs && item.attrs.state) === 'DONE' ? '☑ ' : '☐ ') : '- ';
+      var kids = item.content || [];
+      if (kids.some(adfIsInline)) kids = [{ type: 'paragraph', content: kids }]; // a taskItem holds inline nodes
+      var first = true;
+      kids.forEach(function (c) {
+        if (ADF_LISTS[c.type]) { lines = lines.concat(adfList(c, depth + 1)); return; }
+        lines.push(pad + (first ? marker : '  ') + adfBlock(c).split('\n').join('\n' + pad + '  '));
+        first = false;
+      });
+      if (first) lines.push(pad + marker.replace(/\s+$/, ''));
+    });
+    return lines;
+  }
+  function adfTable(n) {
+    var rows = [];
+    (n.content || []).forEach(function (r, i) {
+      var cells = (r.content || []).map(function (c) { return adfBlocks(c.content).join(' ').replace(/\n/g, ' ').replace(/\|/g, '\\|'); });
+      rows.push('| ' + cells.join(' | ') + ' |');
+      var head = (r.content || []).length && r.content.every(function (c) { return c.type === 'tableHeader'; });
+      if (i === 0 && head) rows.push('|' + cells.map(function () { return ' --- '; }).join('|') + '|');
+    });
+    return rows.join('\n');
+  }
+  function adfBlock(n) {
+    if (!n) return '';
+    var a = n.attrs || {};
+    if (n.type === 'paragraph') return adfInline(n.content);
+    if (n.type === 'heading') return new Array(Math.min(6, Math.max(1, +a.level || 1)) + 1).join('#') + ' ' + adfInline(n.content);
+    if (ADF_LISTS[n.type]) return adfList(n, 0).join('\n');
+    if (n.type === 'codeBlock') return '```' + (a.language || '') + '\n' + adfInline(n.content) + '\n```';
+    if (n.type === 'blockquote') return adfBlocks(n.content).join('\n\n').split('\n').map(function (l) { return l ? '> ' + l : '>'; }).join('\n');
+    if (n.type === 'rule') return '---';
+    if (n.type === 'table') return adfTable(n);
+    if (n.type === 'mediaSingle' || n.type === 'mediaGroup' || n.type === 'media') return '[attachment]';
+    if (n.type === 'blockCard' || n.type === 'embedCard') return a.url || '';
+    if (adfIsInline(n)) return adfInline([n]);
+    if (n.content) return n.content.some(adfIsInline) ? adfInline(n.content) : adfBlocks(n.content).join('\n\n');
+    return '';
+  }
+  function adfBlocks(nodes) {
+    return (nodes || []).map(adfBlock).filter(function (s) { return s !== ''; });
+  }
+  // Atlassian Document Format -> plain text with light markdown: headings,
+  // lists (task items ☐ / ☑), code, links "text (url)", mentions "@name",
+  // tables as pipe rows. A v2 string passes through.
+  JR.adfToText = function (adf) {
+    if (adf == null) return '';
+    if (typeof adf === 'string') return adf;
+    if (adf.type === 'doc') return adfBlocks(adf.content).join('\n\n');
+    return adfBlock(adf);
+  };
+
+  JR.READ_FIELDS = ['summary', 'issuetype', 'status', 'priority', 'assignee', 'reporter', 'created', 'updated', 'duedate',
+    'labels', 'parent', 'issuelinks', 'subtasks', 'description'];
+  JR.READ_DESC_MAX = 4000;
+  JR.READ_COMMENT_MAX = 1000;
+  JR.readFieldCache = {}; // site -> { sprint, points }: field ids found once per session
+  function readFieldIds(client, site) {
+    if (JR.readFieldCache[site]) return Promise.resolve(JR.readFieldCache[site]);
+    return client.get('/rest/api/3/field').then(function (fields) {
+      var out = { sprint: null, points: null };
+      (Array.isArray(fields) ? fields : []).forEach(function (f) {
+        var custom = (f && f.schema && f.schema.custom) || '';
+        if (!out.sprint && /:gh-sprint$/.test(custom)) out.sprint = f.id;
+        if (!out.points && /^(story points?|story point estimate)$/i.test(String((f && f.name) || '').trim())) out.points = f.id;
+      });
+      JR.readFieldCache[site] = out;
+      return out;
+    }, function () { return { sprint: null, points: null }; }); // optional extras: never fatal
+  }
+  function clipText(s, n) {
+    s = String(s == null ? '' : s);
+    return s.length > n ? s.slice(0, n) + '\n… [truncated: ' + (s.length - n) + ' more characters]' : s;
+  }
+  function plainValue(v) {
+    if (v == null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(plainValue);
+    if (v.type === 'doc') return JR.adfToText(v);
+    var pick = v.displayName || v.name || v.value || v.key;
+    return pick != null ? pick : v;
+  }
+  function sprintNames(v) {
+    return (Array.isArray(v) ? v : [v]).map(function (s) {
+      if (s && typeof s === 'object') return (s.name || '') + (s.state ? ' (' + String(s.state).toLowerCase() + ')' : '');
+      var m = /name=([^,\]]*)/.exec(String(s || '')), st = /state=([^,\]]*)/.exec(String(s || ''));
+      return m ? m[1] + (st ? ' (' + st[1].toLowerCase() + ')' : '') : '';
+    }).filter(Boolean).join(', ');
+  }
+  function briefIssue(x) {
+    var f = (x && x.fields) || {};
+    var o = { key: x && x.key, summary: f.summary || '' };
+    if (f.status && f.status.name) o.status = f.status.name;
+    return o;
+  }
+  // one issue as the compact object the model reads; ids = { sprint, points },
+  // ctx = { site, links: { KEY: '#num title' }, extra: [field ids], comments: false to drop them }
+  JR.compactIssue = function (iss, ids, ctx) {
+    ids = ids || {}; ctx = ctx || {};
+    var f = (iss && iss.fields) || {}, out = { key: iss && iss.key };
+    function put(k, v) { if (v != null && v !== '' && !(Array.isArray(v) && !v.length)) out[k] = v; }
+    put('summary', f.summary);
+    put('type', f.issuetype && f.issuetype.name);
+    if (f.status) {
+      put('status', f.status.name);
+      put('statusCategory', f.status.statusCategory && (f.status.statusCategory.name || f.status.statusCategory.key));
+    }
+    put('priority', f.priority && f.priority.name);
+    put('assignee', f.assignee && f.assignee.displayName);
+    put('reporter', f.reporter && f.reporter.displayName);
+    put('created', f.created);
+    put('updated', f.updated);
+    put('duedate', f.duedate);
+    put('labels', f.labels);
+    if (f.parent) {
+      var pf = f.parent.fields || {}, pt = pf.issuetype || {};
+      put('parent', { key: f.parent.key, summary: pf.summary || '', type: pt.name || '' });
+      if (/^epic$/i.test(pt.name || '') || pt.hierarchyLevel === 1) put('epic', f.parent.key);
+    }
+    if (ids.sprint && f[ids.sprint]) put('sprint', sprintNames(f[ids.sprint]));
+    if (ids.points && f[ids.points] != null) put('storyPoints', f[ids.points]);
+    put('links', (f.issuelinks || []).map(function (l) {
+      var t = l.type || {}, out2 = l.outwardIssue, dir = 'outward';
+      if (!out2) { out2 = l.inwardIssue; dir = 'inward'; }
+      var o = briefIssue(out2);
+      return { type: t.name || '', direction: dir, relation: (dir === 'outward' ? t.outward : t.inward) || '', key: o.key, summary: o.summary, status: o.status || '' };
+    }));
+    put('subtasks', (f.subtasks || []).map(briefIssue));
+    put('description', clipText(JR.adfToText(f.description), JR.READ_DESC_MAX));
+    if (ctx.comments !== false && f.comment) {
+      var list = f.comment.comments || [];
+      put('comments', list.slice(-5).map(function (c) {
+        return { author: (c.author && c.author.displayName) || '', created: c.created || '', text: clipText(JR.adfToText(c.body), JR.READ_COMMENT_MAX) };
+      }));
+      var total = f.comment.total != null ? f.comment.total : list.length;
+      if (total > 5) out.commentCount = total;
+    }
+    var extra = {};
+    (ctx.extra || []).forEach(function (id) { if (f[id] !== undefined) extra[id] = plainValue(f[id]); });
+    if (Object.keys(extra).length) out.fields = extra;
+    if (ctx.site && out.key) out.url = JR.siteUrl(ctx.site) + '/browse/' + out.key;
+    if (ctx.links && out.key && ctx.links[out.key]) out.headway = ctx.links[out.key];
+    return out;
+  };
+  // the read_jira tool's work: args = { jql | keys | issue, fields, maxResults,
+  // comments, nextPageToken }; ctx = { site, links }. Bad arguments reject;
+  // anything Jira (or the transport) says comes back as { error }.
+  JR.readJira = function (client, args, ctx) {
+    args = args || {}; ctx = ctx || {};
+    var modes = ['jql', 'keys', 'issue'].filter(function (k) {
+      var v = args[k];
+      return v != null && v !== '' && !(Array.isArray(v) && !v.length);
+    });
+    if (modes.length !== 1) return Promise.reject(new Error('give exactly one of jql, keys or issue'));
+    var mode = modes[0], keys = null;
+    if (mode === 'issue') keys = [args.issue];
+    if (mode === 'keys') {
+      if (!Array.isArray(args.keys)) return Promise.reject(new Error('keys must be an array of issue keys'));
+      if (args.keys.length > 20) return Promise.reject(new Error('at most 20 keys per call (use jql "key in (…)" for more)'));
+      keys = args.keys;
+    }
+    if (keys) {
+      keys = keys.map(function (k) { return String(k).trim().toUpperCase(); });
+      var bad = keys.filter(function (k) { return !/^[A-Z][A-Z0-9_]*-\d+$/.test(k); });
+      if (bad.length) return Promise.reject(new Error('not an issue key: ' + bad.join(', ')));
+    }
+    var comments = args.comments != null ? !!args.comments : mode !== 'jql';
+    var extra = Array.isArray(args.fields) ? args.fields.map(String).filter(Boolean) : [];
+    var max = Math.max(1, Math.min(50, Math.round(+args.maxResults) || 25));
+    return readFieldIds(client, ctx.site || '').then(function (ids) {
+      var fields = [];
+      JR.READ_FIELDS.concat(comments ? ['comment'] : [], [ids.sprint, ids.points].filter(Boolean), extra).forEach(function (x) {
+        if (fields.indexOf(x) === -1) fields.push(x);
+      });
+      var cctx = { site: ctx.site, links: ctx.links || {}, extra: extra, comments: comments };
+      function compact(iss) { return JR.compactIssue(iss, ids, cctx); }
+      if (mode === 'jql') {
+        var body = { jql: String(args.jql), fields: fields, maxResults: max };
+        if (args.nextPageToken) body.nextPageToken = String(args.nextPageToken);
+        return client.post('/rest/api/3/search/jql', body).then(function (res) {
+          var issues = (res && res.issues) || [];
+          var out = { jql: body.jql, count: issues.length, isLast: !(res && res.nextPageToken) && !(res && res.isLast === false) };
+          if (res && res.total != null) out.total = res.total;
+          if (res && res.nextPageToken) out.nextPageToken = res.nextPageToken;
+          out.issues = issues.map(compact);
+          return out;
+        });
+      }
+      // one GET per key (4 in flight, results in the asked order); a missing
+      // key is reported, not fatal
+      var got = new Array(keys.length), missing = [], i = 0;
+      var q = '?fields=' + fields.map(encodeURIComponent).join(',');
+      function next() {
+        if (i >= keys.length) return Promise.resolve();
+        var at = i++, k = keys[at];
+        return client.get('/rest/api/3/issue/' + encodeURIComponent(k) + q).then(function (iss) { got[at] = compact(iss); }, function (err) {
+          if (err && err.status === 404) missing.push(k); else throw err;
+        }).then(next);
+      }
+      var lanes = [];
+      for (var l = 0; l < 4; l++) lanes.push(next());
+      return Promise.all(lanes).then(function () {
+        var found = got.filter(Boolean);
+        if (mode === 'issue') return found.length ? found[0] : { error: 'Jira has no issue ' + keys[0] + ' (or this login cannot see it)' };
+        var out = { issues: found };
+        if (missing.length) out.notFound = missing;
+        return out;
+      });
+    }).then(null, function (err) {
+      var out = { error: errText(err) };
+      if (err && err.status) {
+        out.status = err.status;
+        if (err.status === 401) out.error += ' — the Jira login was refused; check the email and API token in Setup → Jira Integration';
+      }
+      return out;
+    });
+  };
+
   // ------------------------------------------------------------ browser UI
   function esc(s) {
     return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');

@@ -464,6 +464,22 @@
       parameters: { type: 'object', properties: { dryRun: { type: 'boolean', description: 'true = preview only' } } }
     },
     {
+      name: 'read_jira',
+      description: 'Read Jira Cloud directly (read-only; needs the desktop app and the Jira connection on this machine — no project mapping needed). Give exactly one of: jql (a search across every project this Jira login can see), keys (up to 20 issue keys) or issue (one key). Each issue comes back compact: key, summary, type, status and its category, priority, assignee, reporter, created, updated, duedate, labels, parent, epic, sprint and story points (when the site has those fields), links (type, direction, key, summary, status), subtasks, description as text, the last 5 comments (with comments), url, and headway ("#num title" when a Headway feature or story is linked to that key). A search returns count, isLast and nextPageToken — pass nextPageToken with the same jql for the next page. Jira errors (bad JQL, no permission) come back as { error }.',
+      parameters: {
+        type: 'object',
+        properties: {
+          jql: { type: 'string', description: 'JQL, e.g. project = HW AND sprint in openSprints() ORDER BY rank' },
+          keys: { type: 'array', items: { type: 'string' }, description: 'issue keys (at most 20)' },
+          issue: { type: 'string', description: 'one issue key' },
+          fields: { type: 'array', items: { type: 'string' }, description: 'extra Jira field ids to include (e.g. customfield_10050)' },
+          maxResults: { type: 'integer', description: 'search page size, default 25, max 50' },
+          comments: { type: 'boolean', description: 'include the last 5 comments (default true for keys / issue, false for jql)' },
+          nextPageToken: { type: 'string', description: 'from the previous page of the same jql' }
+        }
+      }
+    },
+    {
       name: 'navigate',
       description: 'Show something to the user: switch the view (scoping, prio, planning, sprints, budget, reports, setup, history) and/or select a feature by number.',
       parameters: { type: 'object', properties: { view: { type: 'string' }, num: { type: 'integer' } } }
@@ -697,6 +713,7 @@
       }
       return did;
     }
+    if (name === 'read_jira') return readJira(A, args);
     if (!A.ai.hasDoc()) throw new Error('no project is open — ask the user to open or create one');
     var state = A.ai.state();
     if (name === 'get_project') {
@@ -792,6 +809,30 @@
     if (name === 'sync_jira') return syncJira(A, state, !!args.dryRun);
     throw new Error('tool "' + name + '" is not implemented');
   };
+  // -> Promise: read-only Jira search / issue reads (js/jira.js JR.readJira);
+  // works with no project open, and never commits
+  function readJira(A, args) {
+    var JR = root.HeadwayJira;
+    if (!JR || !JR.readJira) throw new Error('the Jira module is not loaded');
+    var state = A && A.ai && A.ai.hasDoc() ? A.ai.state() : null;
+    var creds = JR.credsFor(state);
+    if (!creds.site || !creds.email || !creds.token) throw new Error('Jira is not connected on this machine — the user sets site, email and API token in Setup → Jira Integration');
+    if (!root.__TAURI__ && !JR.fetchImpl) throw new Error('reading Jira needs the desktop app — Jira Cloud blocks calls from a browser page');
+    var links = {};
+    if (state) {
+      (state.items || []).forEach(function (it) {
+        if (it.jiraKey) links[String(it.jiraKey).toUpperCase()] = '#' + it.num + ' ' + (it.feature || '');
+        (it.stories || []).forEach(function (st) {
+          if (st.jiraKey) links[String(st.jiraKey).toUpperCase()] = '#' + st.num + ' ' + (st.title || '');
+        });
+      });
+      Object.keys(state.epicJira || {}).forEach(function (e) {
+        var k = state.epicJira[e];
+        if (k && !links[String(k).toUpperCase()]) links[String(k).toUpperCase()] = 'epic ' + e;
+      });
+    }
+    return JR.readJira(JR.client(creds), args, { site: creds.site, links: links });
+  }
   // -> Promise: the Jira sync (preview or apply) through js/jira.js
   function syncJira(A, state, dryRun) {
     var JR = root.HeadwayJira;
@@ -876,6 +917,7 @@
     '- Check the validation counts a write returns; if it introduced errors, fix or explain them.',
     '- Refer to features as #num. Keep answers short and concrete; use lists sparingly. You may also answer general project-management and planning questions (estimation, sequencing, risk, scope negotiation, sprint planning) from your own knowledge.',
     '- Jira: when the summary says jira.canSync, sync_jira pushes features (and stories if enabled) to Jira Cloud and reads Done state back; preview with dryRun first and confirm before applying. Jira keys live on features/stories (jiraKey) and epics (epicJira); the mapping (project key, issue types, options) is meta/jira. The connection itself (site, email, token) is set by the user in Setup → Jira Integration.',
+    '- read_jira reads Jira directly (desktop, with the Jira connection; read-only, no confirmation needed): a JQL search across any project the user can see, or issues by key with description, links, subtasks and recent comments. Use it to answer questions about Jira or to compare Jira with the plan (the headway field names the linked feature or story).',
     '- You cannot open, save or export files, or change AI settings; tell the user how to do it in the UI instead.'
   ].join('\n');
 
@@ -1569,17 +1611,117 @@
   };
 
   // ------------------------------------------------------------ files
+  AI.SHEET_MIMES = ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.ms-excel.sheet.macroenabled.12'];
   function kindOf(file) {
-    var t = String(file.type || '');
+    var t = String(file.type || '').toLowerCase(), n = String(file.name || '');
     if (/^image\/(png|jpeg|gif|webp)$/.test(t)) return 'image';
-    if (t === 'application/pdf' || /\.pdf$/i.test(file.name)) return 'pdf';
+    if (t === 'application/pdf' || /\.pdf$/i.test(n)) return 'pdf';
+    // by extension only: Windows labels .csv files application/vnd.ms-excel too
+    if (/\.xls$/i.test(n)) return 'xls';
+    if (/\.xls[xm]$/i.test(n) || AI.SHEET_MIMES.indexOf(t) !== -1) return 'sheet';
     return 'text';
   }
-  // File -> Promise<{ name, type, kind, size, data }>
+  AI.isSheetName = function (name) { return /\.xls[xm]$/i.test(String(name || '')); };
+
+  // ---- Excel workbooks -> text: every visible sheet as CSV of display values
+  function excelRef() {
+    var E = root.ExcelJS;
+    if (!E && typeof require !== 'undefined') { try { E = require('exceljs'); } catch (e) { E = null; } }
+    if (!E) throw new Error('ExcelJS is not loaded');
+    return E;
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function sheetDate(d) {
+    if (isNaN(d.getTime())) return '';
+    var day = d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
+    if (!d.getUTCHours() && !d.getUTCMinutes() && !d.getUTCSeconds()) return day;
+    return day + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + (d.getUTCSeconds() ? ':' + pad2(d.getUTCSeconds()) : '');
+  }
+  // a cell value as the text a reader sees (no number formats applied)
+  function sheetValue(v) {
+    if (v == null) return '';
+    if (v instanceof Date) return sheetDate(v);
+    if (typeof v === 'number') return isFinite(v) ? String(+v.toPrecision(15)) : '';
+    if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+    if (typeof v !== 'object') return String(v);
+    if (Array.isArray(v.richText)) return v.richText.map(function (r) { return r.text || ''; }).join('');
+    if ('formula' in v || 'sharedFormula' in v || 'result' in v) return sheetValue(v.result);
+    if (v.error) return String(v.error);
+    if (v.text != null) return sheetValue(v.text); // hyperlink: its text
+    if (v.hyperlink) return String(v.hyperlink);
+    return '';
+  }
+  function csvCell(s) { return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+  // ArrayBuffer -> Promise<text>; limit = the most characters to return
+  AI.sheetText = function (buf, name, limit) {
+    var ExcelJS = excelRef();
+    var wb = new ExcelJS.Workbook();
+    limit = limit || AI.TEXT_FILE_MAX;
+    return Promise.resolve().then(function () { return wb.xlsx.load(buf); }).then(function () {
+      var sheets = [];
+      wb.eachSheet(function (ws) {
+        if (ws.state === 'hidden' || ws.state === 'veryHidden' || ws.name === '_RoadmapTool') return;
+        var rows = [], maxCol = 0;
+        ws.eachRow({ includeEmpty: false }, function (row, r) {
+          var cells = [];
+          row.eachCell({ includeEmpty: false }, function (cell, c) {
+            // a merged range keeps its value in the top-left cell only
+            if (cell.type === ExcelJS.ValueType.Merge) return;
+            var s = sheetValue(cell.value);
+            if (s !== '') { cells[c] = s; if (c > maxCol) maxCol = c; }
+          });
+          if (cells.length) rows[r] = cells;
+        });
+        var lines = [];
+        for (var r = 1; r < rows.length; r++) {
+          var cells = rows[r] || [], out = [];
+          for (var c = 1; c <= maxCol; c++) out.push(csvCell(cells[c] || ''));
+          lines.push(out.join(','));
+        }
+        sheets.push({ name: ws.name, cols: maxCol, lines: lines });
+      });
+      var text = '';
+      for (var i = 0; i < sheets.length; i++) {
+        var sh = sheets[i];
+        var head = (i ? '\n\n' : '') + '## Sheet: ' + sh.name + ' (' + sh.lines.length + ' rows × ' + sh.cols + ' cols)';
+        if (text.length + head.length > limit) return text + '\n' + truncLine(0, sh, sheets.slice(i + 1));
+        text += head;
+        for (var j = 0; j < sh.lines.length; j++) {
+          if (text.length + 1 + sh.lines[j].length > limit) return text + '\n' + truncLine(j, sh, sheets.slice(i + 1));
+          text += '\n' + sh.lines[j];
+        }
+      }
+      return text;
+    }, function () {
+      throw new Error(name + ' could not be read as an Excel workbook');
+    });
+  };
+  function truncLine(shown, sh, rest) {
+    return '[truncated: showed ' + shown + ' of ' + sh.lines.length + ' rows in sheet ' + sh.name + '; remaining sheets: ' +
+      (rest.length ? rest.map(function (x) { return x.name; }).join(', ') : 'none') + ']';
+  }
+  function readBuffer(file) {
+    if (typeof file.arrayBuffer === 'function') return file.arrayBuffer();
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onerror = function () { reject(new Error('could not read ' + file.name)); };
+      r.onload = function () { resolve(r.result); };
+      r.readAsArrayBuffer(file);
+    });
+  }
+
+  // File -> Promise<{ name, type, kind, size, data }>; a workbook arrives as
+  // kind 'text' (CSV per sheet, sheet: true) so every provider reads it
   AI.readFile = function (file) {
     var kind = kindOf(file);
+    if (kind === 'xls') return Promise.reject(new Error(file.name + ' is an old .xls file; save it as .xlsx'));
     var max = kind === 'text' ? AI.TEXT_FILE_MAX : AI.BIN_FILE_MAX;
     if (file.size > max) return Promise.reject(new Error(file.name + ' is too large (' + Math.round(file.size / 1024) + ' KB; limit ' + Math.round(max / 1024) + ' KB)'));
+    if (kind === 'sheet') {
+      return readBuffer(file).then(function (buf) { return AI.sheetText(buf, file.name, AI.TEXT_FILE_MAX); }).then(function (txt) {
+        return { name: file.name, type: 'text/csv', kind: 'text', sheet: true, size: file.size, data: txt };
+      });
+    }
     return new Promise(function (resolve, reject) {
       var r = new FileReader();
       r.onerror = function () { reject(new Error('could not read ' + file.name)); };
@@ -1587,7 +1729,7 @@
         var out = { name: file.name, type: file.type || (kind === 'pdf' ? 'application/pdf' : 'text/plain'), kind: kind, size: file.size };
         if (kind === 'text') {
           var txt = String(r.result || '');
-          if (/[\x00-\x08\x0E-\x1F]/.test(txt.slice(0, 2000))) { reject(new Error(file.name + ' is not a text, image or PDF file')); return; }
+          if (/[\x00-\x08\x0E-\x1F]/.test(txt.slice(0, 2000))) { reject(new Error(file.name + ' is not a text, image, PDF or Excel file')); return; }
           out.data = txt;
         } else out.data = String(r.result || '').replace(/^data:[^,]*,/, '');
         resolve(out);
@@ -1879,12 +2021,15 @@
       if (jc.nothingToSync) return 'Jira already in sync';
       return 'Synced Jira · ' + jc.created + ' created, ' + jc.updated + ' updated' + (jc.errors && jc.errors.length ? ', ' + jc.errors.length + ' problem(s)' : '');
     }
+    if (r.name === 'read_jira') return 'Read Jira · ' + (a.jql ? a.jql : Array.isArray(a.keys) ? a.keys.join(', ') : (a.issue || ''));
     if (r.name === 'navigate') return 'Showed ' + (a.view ? a.view : '') + (a.num != null ? ' #' + a.num : '');
     return r.name;
   }
   function isWrite(name) { return /^(add_items|update_items|update_project|set_preference|sync_jira)$/.test(name); }
+  AI.toolTitle = toolTitle;
+  AI.isWrite = isWrite;
   function attachChip(f, i, removable) {
-    var ico = f.kind === 'image' ? 'image' : f.kind === 'pdf' ? 'file-text' : 'file';
+    var ico = f.kind === 'image' ? 'image' : f.kind === 'pdf' ? 'file-text' : (f.sheet || AI.isSheetName(f.name)) ? 'sheet' : 'file';
     return '<span class="ai-file" title="' + esc(f.name) + (f.size ? ' · ' + Math.round(f.size / 1024) + ' KB' : '') + '"><i data-lucide="' + ico + '"></i>' + esc(f.name) +
       (removable ? '<button data-airm="' + i + '" title="Remove"><i data-lucide="x"></i></button>' : '') + '</span>';
   }
@@ -1948,7 +2093,7 @@
       '<button id="aiAttach" class="ai-ib" title="Attach files"><i data-lucide="paperclip"></i></button>' +
       '<select id="aiModelSel" title="' + esc(curModel || 'Model') + '">' + modelOpts + '</select>' +
       effortSel +
-      '<input type="file" id="aiFile" multiple hidden accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/*,.md,.csv,.json,.txt">' +
+      '<input type="file" id="aiFile" multiple hidden accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/*,.md,.csv,.json,.txt,.xlsx,.xlsm,.xls,' + AI.SHEET_MIMES.join(',') + '">' +
       '<span class="ai-hint" id="aiHint"></span>' +
       '<button id="aiSend" class="primary" title="Send  ↵"><i data-lucide="arrow-up"></i></button>' +
       '<button id="aiStop" class="danger" title="Stop" hidden><i data-lucide="square"></i></button>' +

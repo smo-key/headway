@@ -1298,6 +1298,38 @@ JR.apply(plan, client, null).then(function (result) {
     });
   });
 }).then(function () {
+  console.log('— adfToText (Jira rich text → plain text for the assistant)');
+  function t(text, marks) { var n = { type: 'text', text: text }; if (marks) n.marks = marks; return n; }
+  function p() { return { type: 'paragraph', content: [].slice.call(arguments) }; }
+  function doc() { return { type: 'doc', version: 1, content: [].slice.call(arguments) }; }
+  function li() { return { type: 'listItem', content: [].slice.call(arguments) }; }
+  eq(JR.adfToText(null), '', 'nothing → empty');
+  eq(JR.adfToText('plain v2 text'), 'plain v2 text', 'a string passes through');
+  eq(JR.adfToText(doc({ type: 'heading', attrs: { level: 2 }, content: [t('Goal')] }, p(t('One')), p(t('Two')))),
+    '## Goal\n\nOne\n\nTwo', 'headings and paragraphs, blank line between blocks');
+  eq(JR.adfToText(doc({ type: 'bulletList', content: [
+    li(p(t('a')), { type: 'orderedList', attrs: { order: 3 }, content: [li(p(t('x'))), li(p(t('y')))] }),
+    li(p(t('b')))] })),
+  '- a\n  3. x\n  4. y\n- b', 'nested bullet / numbered lists indent and number from attrs.order');
+  eq(JR.adfToText(doc({ type: 'taskList', attrs: { localId: 'l' }, content: [
+    { type: 'taskItem', attrs: { state: 'DONE' }, content: [t('shipped')] },
+    { type: 'taskItem', attrs: { state: 'TODO' }, content: [t('pending')] },
+    { type: 'taskList', content: [{ type: 'taskItem', attrs: { state: 'TODO' }, content: [t('sub')] }] }] })),
+  '☑ shipped\n☐ pending\n  ☐ sub', 'task lists tick ☑ / ☐, nested ones indent');
+  eq(JR.adfToText(doc(p(t('see '), t('the spec', [{ type: 'link', attrs: { href: 'https://x.io/s' } }]), t(' and '),
+    t('https://x.io/a', [{ type: 'link', attrs: { href: 'https://x.io/a' } }])))),
+  'see the spec (https://x.io/s) and https://x.io/a', 'links read "text (url)", a bare url once');
+  eq(JR.adfToText(doc(p({ type: 'mention', attrs: { id: 'acc1', text: '@Ada Lovelace' } }, t(' and '), { type: 'mention', attrs: { id: 'acc2', text: 'Bob' } },
+    { type: 'hardBreak' }, t('next')))), '@Ada Lovelace and @Bob\nnext', 'mentions read @name; hard breaks are newlines');
+  eq(JR.adfToText(doc(p(t('run '), t('make test', [{ type: 'code' }])), { type: 'codeBlock', attrs: { language: 'js' }, content: [t('var a = 1;\nvar b = 2;')] })),
+    'run `make test`\n\n```js\nvar a = 1;\nvar b = 2;\n```', 'inline code and code blocks');
+  eq(JR.adfToText(doc({ type: 'table', content: [
+    { type: 'tableRow', content: [{ type: 'tableHeader', content: [p(t('Name'))] }, { type: 'tableHeader', content: [p(t('State'))] }] },
+    { type: 'tableRow', content: [{ type: 'tableCell', content: [p(t('A|B'))] }, { type: 'tableCell', content: [p(t('done'))] }] }] })),
+  '| Name | State |\n| --- | --- |\n| A\\|B | done |', 'tables are pipe rows (header separator, pipes escaped)');
+  eq(JR.adfToText(doc({ type: 'blockquote', content: [p(t('quoted'))] }, { type: 'rule' }, p({ type: 'status', attrs: { text: 'BLOCKED' } }, t(' '), { type: 'emoji', attrs: { shortName: ':smile:', text: '😄' } }))),
+    '> quoted\n\n---\n\n[BLOCKED] 😄', 'quotes, rules, status lozenges and emoji');
+}).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }, function (e) { console.error(e); process.exit(1); });
