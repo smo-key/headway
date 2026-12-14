@@ -2477,7 +2477,7 @@
       relabelTest();
       var ls = $('#jrLoginSite');
       if (ls) ls.textContent = 'Your login is for ' + target + '.';
-      var full = { site: JR.siteUrl(c.site), email: c.email, token: c.token };
+      var full = { site: 'https://' + target, email: c.email, token: c.token };
       out.textContent = 'Connecting…';
       JR.testConnection(full, $('#jrProject').value.trim().toUpperCase()).then(function (r) {
         out.textContent = 'Connected as ' + r.user + (r.project ? ' · project “' + r.project + '”' : '');
