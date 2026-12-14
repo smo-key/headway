@@ -3720,3 +3720,6 @@ body.wizard-open #docTitle { pointer-events: none; }
 .su-roleadd { font-size: 12px; padding: 2px 8px; min-height: 0; border-radius: 10px; }
 /* wizard: the step in the app's top bar */
 .jr-saved { margin-left: 8px; vertical-align: 2px; }
+.jr-warn { color: var(--warn); background: var(--warn-bg); border-radius: 6px; padding: 6px 8px; }
+.jr-warn svg { width: 14px; height: 14px; vertical-align: -2px; }
+.jr-warn button { margin-left: 6px; }

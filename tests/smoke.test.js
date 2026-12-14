@@ -3341,7 +3341,7 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
 
 // ---------------------------------------------------------------- Jira login stays on this machine
 {
-  window.HeadwayJira.saveCreds({ email: 'me@example.com', token: 'SECRET-TOKEN-123' });
+  window.HeadwayJira.saveCreds({ email: 'me@example.com', token: 'SECRET-TOKEN-123', site: 'https://x.atlassian.net' });
   window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira = { site: 'https://x.atlassian.net', project: 'HW' }; })");
   const docJson = JSON.stringify(state());
   const uiJson = window.localStorage.getItem('headway-ui-v1') || '';
@@ -3350,6 +3350,110 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(uiJson.indexOf('SECRET-TOKEN-123') === -1, 'the Jira token is not in the UI snapshot that the file carries');
   ok(docJson.indexOf('x.atlassian.net') !== -1, 'the site and project are shared through the document');
   ok(window.HeadwayJira.credsFor(state()).site === 'https://x.atlassian.net', 'the login pairs with the document site');
+  const eqS = function (a, b, n) { ok(JSON.stringify(a) === JSON.stringify(b), n + ' (got ' + JSON.stringify(a) + ')'); };
+  const J = window.HeadwayJira;
+  const setDocSite = function (site) { window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira.site = " + JSON.stringify(site) + "; })"); };
+  const menuItem = function (re) {
+    // the last match: the disabled message line above names the same action
+    const hits = Array.prototype.filter.call(doc.querySelectorAll('#popover .menu-list [data-mi]'), function (el) { return re.test(el.textContent); });
+    return hits[hits.length - 1] || null;
+  };
+  setDocSite('https://other.atlassian.net');
+  const other = J.credsFor(state());
+  ok(!other.token && !other.email && /other\.atlassian\.net/.test(other.error || ''), 'a document on another site gets no login');
+  // the topbar says so
+  J.refreshStatus();
+  const btnJ = doc.querySelector('#btnJira');
+  ok(btnJ && btnJ.className === 'error' && /Jira login needs attention/.test(btnJ.title) && /Use my Jira login with other\.atlassian\.net/.test(btnJ.title),
+    'the Jira button shows the login problem, with the fix, in its tooltip');
+  // the status menu: the message and the one-click confirm
+  J.statusMenu(btnJ);
+  ok(/your Jira login is for x\.atlassian\.net/.test(doc.querySelector('#popover').textContent), 'the status menu shows the message');
+  const useIt = menuItem(/Use my Jira login with other\.atlassian\.net/);
+  ok(!!useIt, 'the status menu offers “Use my Jira login with other.atlassian.net”');
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'nothing rebinds until it is clicked');
+  if (useIt) click(useIt);
+  eqS(J.loadCreds().site, 'https://other.atlassian.net', 'the click ties the login to the project\'s site');
+  ok(!J.loginProblem(state()), '…and the problem is gone');
+  doc.querySelector('#popover').hidden = true;
+  doc.querySelector('#popover').innerHTML = '';
+  // the Sync dialog offers the same button
+  setDocSite('https://x.atlassian.net');
+  J.syncModal();
+  const mh = doc.querySelector('#modalHost');
+  ok(/Use my Jira login with x\.atlassian\.net/.test(mh.textContent) && !!mh.querySelector('[data-m=bind]'), 'the Sync dialog shows the problem and the button');
+  click(mh.querySelector('[data-m=bind]'));
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'the dialog\'s button binds the login back');
+  window.HeadwayApp.closeModal();
+  // Setup → Jira: which site the login is for, a warning and the button; edits never rebind
+  setDocSite('https://other.atlassian.net');
+  window.HeadwayApp.openSetup('jira');
+  const card = doc.querySelector('#jiraSettingsCard');
+  ok(/Your login is for x\.atlassian\.net/.test(card.textContent), 'Setup says which site the login is for');
+  ok(/This project points at other\.atlassian\.net/.test(card.textContent) && !!card.querySelector('#jrBind'), 'Setup warns and offers the button when the project differs');
+  const jrToken = card.querySelector('#jrToken'), jrSite = card.querySelector('#jrSite'), jrTest = card.querySelector('#jrTest');
+  jrToken.value = 'TOK2';
+  jrToken.dispatchEvent(new window.Event('change', { bubbles: true }));
+  eqS(J.loadCreds(), { email: 'me@example.com', token: 'TOK2', site: 'https://x.atlassian.net' }, 'editing the token keeps the login\'s own site');
+  eqS(jrTest.textContent, 'Test and use with other.atlassian.net', 'Test connection names the switch when the site field differs');
+  jrSite.value = 'x.atlassian.net';
+  jrSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  eqS(jrTest.textContent, 'Test connection', '…and is plain when it matches the login');
+  jrSite.value = 'other.atlassian.net';
+  jrSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  click(card.querySelector('#jrBind'));
+  eqS(J.loadCreds().site, 'https://other.atlassian.net', 'Setup\'s button binds the login');
+  ok(!/This project points at/.test(doc.querySelector('#jiraSettingsCard').textContent), 'the warning goes away');
+  // stale buttons: the project's site changes between drawing and clicking → nothing is bound
+  J.saveCreds({ email: 'me@example.com', token: 'TOK2', site: 'https://x.atlassian.net' });
+  setDocSite('https://other.atlassian.net');
+  J.statusMenu(doc.querySelector('#btnJira'));
+  const staleM = menuItem(/Use my Jira login with other\.atlassian\.net/);
+  setDocSite('https://third.atlassian.net');
+  if (staleM) click(staleM);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a stale status-menu item binds nothing');
+  doc.querySelector('#popover').hidden = true;
+  doc.querySelector('#popover').innerHTML = '';
+  setDocSite('https://other.atlassian.net');
+  J.syncModal();
+  const staleD = doc.querySelector('#modalHost [data-m=bind]');
+  setDocSite('https://third.atlassian.net');
+  if (staleD) click(staleD);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a stale Sync dialog button binds nothing');
+  ok(/Use my Jira login with third\.atlassian\.net/.test(doc.querySelector('#modalHost').textContent), '…and the dialog redraws with the new site');
+  window.HeadwayApp.closeModal();
+  setDocSite('https://other.atlassian.net');
+  window.HeadwayApp.openSetup('jira');
+  const staleS = doc.querySelector('#jrBind');
+  setDocSite('https://third.atlassian.net');
+  if (staleS) click(staleS);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a stale Setup button binds nothing');
+  // "Test and use with <host>" only for the host it showed
+  window.HeadwayApp.openSetup('jira');
+  const tSite = doc.querySelector('#jrSite'), tBtn = doc.querySelector('#jrTest');
+  tSite.value = 'other.atlassian.net';
+  tSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  eqS(tBtn.textContent, 'Test and use with other.atlassian.net', 'the Test button names the host');
+  tSite.value = 'fourth.atlassian.net'; // changed without the label following
+  click(tBtn);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a click for a host the button did not show binds nothing');
+  eqS(tBtn.textContent, 'Test and use with fourth.atlassian.net', '…and the button relabels');
+  // an invalid site: no request, no bind, a clear message
+  tSite.value = 'evil.com x.atlassian.net';
+  tSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  click(tBtn);
+  ok(/isn't a valid address: "evil\.com x\.atlassian\.net"/.test(doc.querySelector('#jrTestOut').textContent), 'Test refuses an invalid site and says why');
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', '…binding nothing');
+  setDocSite('evil.com\\@x.atlassian.net');
+  window.HeadwayApp.openSetup('jira');
+  ok(/isn't a valid address/.test(doc.querySelector('#jiraSettingsCard').textContent) && !doc.querySelector('#jrBind'), 'an invalid project site: the warning, no bind button');
+  // a login saved before logins kept their site
+  setDocSite('https://other.atlassian.net');
+  J.saveCreds({ email: 'me@example.com', token: 'TOK2' });
+  window.HeadwayApp.openSetup('jira');
+  ok(/not tied to a site yet/.test(doc.querySelector('#jiraSettingsCard').textContent) && !!doc.querySelector('#jrBind'), 'an unbound login says so and offers the button');
+  setDocSite('https://x.atlassian.net');
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
   window.localStorage.removeItem('headway-jira-v1');
   // the per-person workstream filter keys on the open document; the browser build has one
   ok(window.HeadwayApp.ai.docKey() === 'local', 'the browser build keys the Jira filter as local');

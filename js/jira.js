@@ -1639,6 +1639,8 @@
     }
     if (JR.job) { out.kind = 'busy'; out.label = 'Syncing… ' + (JR.job.progress || ''); return out; }
     if (!JR.hasCreds() || !j.project) { out.kind = 'off'; out.label = 'Jira sync not set up'; return out; }
+    var problem = JR.loginProblem(state);
+    if (problem) { out.kind = 'error'; out.label = 'Jira login needs attention'; out.problem = problem; out.bindHost = JR.bindHost(state); return out; }
     if (!j.lastSync) { out.kind = 'never'; out.label = 'Not synced yet'; return out; }
     out.auto = j.auto !== false;
     if (j.lastErrors) { out.kind = 'error'; out.label = 'Last sync had ' + j.lastErrors + ' problem' + (j.lastErrors === 1 ? '' : 's'); return out; }
@@ -1662,6 +1664,339 @@
     return Math.round(h / 24) + ' days ago';
   }
 
+  // ------------------------------------------------------------ read (the assistant's read_jira tool)
+  // Read-only: searches and issue reads, never a write. Self-contained so the
+  // sync code above stays untouched.
+  var ADF_LISTS = { bulletList: 1, orderedList: 1, taskList: 1 };
+  var ADF_INLINE = { text: 1, hardBreak: 1, mention: 1, emoji: 1, status: 1, date: 1, inlineCard: 1 };
+  JR.ADF_MAX_DEPTH = 50; // deeper than this, the rest is emitted as flat text
+  function adfIsInline(n) { return !!(n && ADF_INLINE[n.type]); }
+  // a node's children, holes (null / undefined) dropped
+  function adfKids(n) { return n && Array.isArray(n.content) ? n.content.filter(function (c) { return c != null; }) : []; }
+  // every text in a subtree, space-joined, without recursion (a runaway tail)
+  function adfFlat(n) {
+    var out = [], stack = [n];
+    while (stack.length) {
+      var x = stack.pop();
+      if (!x || typeof x !== 'object') continue;
+      if (typeof x.text === 'string' && x.text) out.push(x.text);
+      else if (x.attrs && typeof x.attrs.text === 'string' && x.attrs.text) out.push(x.attrs.text);
+      var k = adfKids(x);
+      for (var i = k.length - 1; i >= 0; i--) stack.push(k[i]);
+    }
+    return out.join(' ');
+  }
+  function adfInline(nodes, lv) {
+    return (nodes || []).map(function (n) {
+      if (!n) return '';
+      var a = n.attrs || {};
+      if (n.type === 'text') {
+        var s = n.text || '', href = null;
+        (n.marks || []).forEach(function (m) {
+          if (!m) return;
+          if (m.type === 'code') s = '`' + s + '`';
+          else if (m.type === 'strong') s = '**' + s + '**';
+          else if (m.type === 'em') s = '*' + s + '*';
+          else if (m.type === 'strike') s = '~~' + s + '~~';
+          else if (m.type === 'link' && m.attrs && m.attrs.href) href = m.attrs.href;
+        });
+        if (href && href !== n.text) s += ' (' + href + ')';
+        return s;
+      }
+      if (n.type === 'hardBreak') return '\n';
+      if (n.type === 'mention') { var nm = String(a.text || a.id || ''); return nm.charAt(0) === '@' ? nm : '@' + nm; }
+      if (n.type === 'emoji') return a.text || a.shortName || '';
+      if (n.type === 'status') return '[' + (a.text || '') + ']';
+      if (n.type === 'date') { var dt = new Date(+a.timestamp); return a.timestamp && !isNaN(dt.getTime()) ? dt.toISOString().slice(0, 10) : ''; }
+      if (n.type === 'inlineCard') return a.url || '';
+      if (lv > JR.ADF_MAX_DEPTH) return adfFlat(n);
+      return adfInline(adfKids(n), lv + 1);
+    }).join('');
+  }
+  function adfList(n, depth, lv) {
+    if (lv > JR.ADF_MAX_DEPTH) return [new Array(depth + 1).join('  ') + adfFlat(n)];
+    var lines = [], pad = new Array(depth + 1).join('  '), num = +((n.attrs || {}).order) || 1;
+    adfKids(n).forEach(function (item) {
+      if (ADF_LISTS[item.type]) { lines = lines.concat(adfList(item, depth + 1, lv + 1)); return; }
+      var marker = n.type === 'orderedList' ? (num++) + '. ' : n.type === 'taskList' ? ((item.attrs && item.attrs.state) === 'DONE' ? '☑ ' : '☐ ') : '- ';
+      var kids = adfKids(item);
+      if (kids.some(adfIsInline)) kids = [{ type: 'paragraph', content: kids }]; // a taskItem holds inline nodes
+      var first = true;
+      kids.forEach(function (c) {
+        if (ADF_LISTS[c.type]) { lines = lines.concat(adfList(c, depth + 1, lv + 1)); return; }
+        lines.push(pad + (first ? marker : '  ') + adfBlock(c, lv + 1).split('\n').join('\n' + pad + '  '));
+        first = false;
+      });
+      if (first) lines.push(pad + marker.replace(/\s+$/, ''));
+    });
+    return lines;
+  }
+  function adfTable(n, lv) {
+    var rows = [];
+    adfKids(n).forEach(function (r) {
+      var rc = adfKids(r);
+      var cells = rc.map(function (c) { return adfBlocks(adfKids(c), lv + 1).join(' ').replace(/\n/g, ' ').replace(/\|/g, '\\|'); });
+      rows.push('| ' + cells.join(' | ') + ' |');
+      var head = rc.length && rc.every(function (c) { return c.type === 'tableHeader'; });
+      if (rows.length === 1 && head) rows.push('|' + cells.map(function () { return ' --- '; }).join('|') + '|');
+    });
+    return rows.join('\n');
+  }
+  function adfBlock(n, lv) {
+    if (!n) return '';
+    lv = lv || 0;
+    if (lv > JR.ADF_MAX_DEPTH) return adfFlat(n);
+    var a = n.attrs || {};
+    if (n.type === 'paragraph') return adfInline(adfKids(n), lv + 1);
+    if (n.type === 'heading') return new Array(Math.min(6, Math.max(1, +a.level || 1)) + 1).join('#') + ' ' + adfInline(adfKids(n), lv + 1);
+    if (ADF_LISTS[n.type]) return adfList(n, 0, lv + 1).join('\n');
+    if (n.type === 'codeBlock') return '```' + (a.language || '') + '\n' + adfInline(adfKids(n), lv + 1) + '\n```';
+    if (n.type === 'blockquote') return adfBlocks(adfKids(n), lv + 1).join('\n\n').split('\n').map(function (l) { return l ? '> ' + l : '>'; }).join('\n');
+    if (n.type === 'rule') return '---';
+    if (n.type === 'table') return adfTable(n, lv + 1);
+    if (n.type === 'mediaSingle' || n.type === 'mediaGroup' || n.type === 'media') return '[attachment]';
+    if (n.type === 'blockCard' || n.type === 'embedCard') return a.url || '';
+    if (adfIsInline(n)) return adfInline([n], lv + 1);
+    var kids = adfKids(n);
+    var body = kids.some(adfIsInline) ? adfInline(kids, lv + 1) : adfBlocks(kids, lv + 1).join('\n\n');
+    // expand / nestedExpand: keep the title as a bold line
+    if ((n.type === 'expand' || n.type === 'nestedExpand') && a.title) return '**' + a.title + '**' + (body ? '\n\n' + body : '');
+    return body;
+  }
+  function adfBlocks(nodes, lv) {
+    return (nodes || []).map(function (n) { return adfBlock(n, lv); }).filter(function (s) { return s !== ''; });
+  }
+  // Atlassian Document Format -> plain text with light markdown: headings,
+  // lists (task items ☐ / ☑), code, links "text (url)", mentions "@name",
+  // tables as pipe rows, expand titles in bold. A v2 string passes through.
+  // Null children are skipped; past JR.ADF_MAX_DEPTH levels the rest is flat text.
+  JR.adfToText = function (adf) {
+    if (adf == null) return '';
+    if (typeof adf === 'string') return adf;
+    if (adf.type === 'doc') return adfBlocks(adfKids(adf), 0).join('\n\n');
+    return adfBlock(adf, 0);
+  };
+
+  JR.READ_FIELDS = ['summary', 'issuetype', 'status', 'priority', 'assignee', 'reporter', 'created', 'updated', 'duedate',
+    'labels', 'parent', 'issuelinks', 'subtasks', 'description'];
+  JR.READ_DESC_MAX = 4000;
+  JR.READ_COMMENT_MAX = 1000;
+  JR.readFieldCache = {}; // site -> { sprint, points }: field ids found once per session
+  function readFieldIds(client, site) {
+    if (JR.readFieldCache[site]) return Promise.resolve(JR.readFieldCache[site]);
+    return client.get('/rest/api/3/field').then(function (fields) {
+      var out = { sprint: null, points: null };
+      (Array.isArray(fields) ? fields : []).forEach(function (f) {
+        var custom = (f && f.schema && f.schema.custom) || '';
+        if (!out.sprint && /:gh-sprint$/.test(custom)) out.sprint = f.id;
+        if (!out.points && /^(story points?|story point estimate)$/i.test(String((f && f.name) || '').trim())) out.points = f.id;
+      });
+      JR.readFieldCache[site] = out;
+      return out;
+    }, function () { return { sprint: null, points: null }; }); // optional extras: never fatal
+  }
+  function clipText(s, n) {
+    s = String(s == null ? '' : s);
+    return s.length > n ? s.slice(0, n) + '\n… [truncated: ' + (s.length - n) + ' more characters]' : s;
+  }
+  function plainValue(v) {
+    if (v == null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(plainValue);
+    if (v.type === 'doc') return JR.adfToText(v);
+    var pick = v.displayName || v.name || v.value || v.key;
+    return pick != null ? pick : v;
+  }
+  // an extra field's value, held to the description cap
+  function clipValue(v) {
+    if (typeof v === 'string') return clipText(v, JR.READ_DESC_MAX);
+    var j = v == null ? '' : JSON.stringify(v);
+    return j && j.length > JR.READ_DESC_MAX ? clipText(j, JR.READ_DESC_MAX) : v;
+  }
+  // hold a result to JR.READ_BUDGET characters of JSON: drop comments, then
+  // shorten descriptions, then leave issues out (truncated, omitted keys)
+  JR.READ_BUDGET = 100 * 1024;
+  JR.READ_SHORT_DESC = 500;
+  JR.READ_LIST_MAX = 10; // links / subtasks kept per issue when trimming
+  function fitBudget(out, list) {
+    function over() { return JSON.stringify(out).length > JR.READ_BUDGET; }
+    if (!over()) return out;
+    var did = [];
+    // one step: apply fn to every issue while still over; name it only when it changed something
+    function step(label, fn) {
+      if (!over()) return;
+      var changed = false;
+      list.forEach(function (i) { if (fn(i)) changed = true; });
+      if (changed) did.push(label);
+    }
+    step('dropped comments (read single issues for them)', function (i) {
+      if (!i.comments) return false;
+      delete i.comments; delete i.commentCount;
+      return true;
+    });
+    step('shortened descriptions to ' + JR.READ_SHORT_DESC + ' characters', function (i) {
+      if (!i.description || i.description.length <= JR.READ_SHORT_DESC) return false;
+      i.description = clipText(i.description, JR.READ_SHORT_DESC);
+      return true;
+    });
+    step('dropped the extra fields', function (i) {
+      if (!i.fields) return false;
+      delete i.fields;
+      return true;
+    });
+    step('trimmed links and subtasks to ' + JR.READ_LIST_MAX + ' each (linkCount / subtaskCount give the totals)', function (i) {
+      var ch = false;
+      if (i.links && i.links.length > JR.READ_LIST_MAX) { i.linkCount = i.links.length; i.links = i.links.slice(0, JR.READ_LIST_MAX); ch = true; }
+      if (i.subtasks && i.subtasks.length > JR.READ_LIST_MAX) { i.subtaskCount = i.subtasks.length; i.subtasks = i.subtasks.slice(0, JR.READ_LIST_MAX); ch = true; }
+      return ch;
+    });
+    if (over() && out.issues && out.issues.length > 1) {
+      var omitted = [];
+      while (out.issues.length > 1 && over()) omitted.unshift(out.issues.pop().key);
+      out.truncated = true;
+      out.omitted = omitted;
+      did.push('left out ' + omitted.length + ' issue(s), listed in omitted — narrow the JQL, ask for fewer (maxResults), or read the omitted keys with keys');
+    }
+    if (did.length) out.note = 'Result too large for one reply: ' + did.join('; ') + '.';
+    if (over()) out.truncated = true;
+    return out;
+  }
+  function sprintNames(v) {
+    return (Array.isArray(v) ? v : [v]).map(function (s) {
+      if (s && typeof s === 'object') return (s.name || '') + (s.state ? ' (' + String(s.state).toLowerCase() + ')' : '');
+      var m = /name=([^,\]]*)/.exec(String(s || '')), st = /state=([^,\]]*)/.exec(String(s || ''));
+      return m ? m[1] + (st ? ' (' + st[1].toLowerCase() + ')' : '') : '';
+    }).filter(Boolean).join(', ');
+  }
+  function briefIssue(x) {
+    var f = (x && x.fields) || {};
+    var o = { key: x && x.key, summary: f.summary || '' };
+    if (f.status && f.status.name) o.status = f.status.name;
+    return o;
+  }
+  // one issue as the compact object the model reads; ids = { sprint, points },
+  // ctx = { site, links: { KEY: '#num title' }, extra: [field ids], comments: false to drop them }
+  JR.compactIssue = function (iss, ids, ctx) {
+    ids = ids || {}; ctx = ctx || {};
+    var f = (iss && iss.fields) || {}, out = { key: iss && iss.key };
+    function put(k, v) { if (v != null && v !== '' && !(Array.isArray(v) && !v.length)) out[k] = v; }
+    put('summary', f.summary);
+    put('type', f.issuetype && f.issuetype.name);
+    if (f.status) {
+      put('status', f.status.name);
+      put('statusCategory', f.status.statusCategory && (f.status.statusCategory.name || f.status.statusCategory.key));
+    }
+    put('priority', f.priority && f.priority.name);
+    put('assignee', f.assignee && f.assignee.displayName);
+    put('reporter', f.reporter && f.reporter.displayName);
+    put('created', f.created);
+    put('updated', f.updated);
+    put('duedate', f.duedate);
+    put('labels', f.labels);
+    if (f.parent) {
+      var pf = f.parent.fields || {}, pt = pf.issuetype || {};
+      put('parent', { key: f.parent.key, summary: pf.summary || '', type: pt.name || '' });
+      if (/^epic$/i.test(pt.name || '') || pt.hierarchyLevel === 1) put('epic', f.parent.key);
+    }
+    if (ids.sprint && f[ids.sprint]) put('sprint', sprintNames(f[ids.sprint]));
+    if (ids.points && f[ids.points] != null) put('storyPoints', f[ids.points]);
+    put('links', (f.issuelinks || []).map(function (l) {
+      var t = l.type || {}, out2 = l.outwardIssue, dir = 'outward';
+      if (!out2) { out2 = l.inwardIssue; dir = 'inward'; }
+      var o = briefIssue(out2);
+      return { type: t.name || '', direction: dir, relation: (dir === 'outward' ? t.outward : t.inward) || '', key: o.key, summary: o.summary, status: o.status || '' };
+    }));
+    put('subtasks', (f.subtasks || []).map(briefIssue));
+    put('description', clipText(JR.adfToText(f.description), JR.READ_DESC_MAX));
+    if (ctx.comments !== false && f.comment) {
+      var list = f.comment.comments || [];
+      put('comments', list.slice(-5).map(function (c) {
+        return { author: (c.author && c.author.displayName) || '', created: c.created || '', text: clipText(JR.adfToText(c.body), JR.READ_COMMENT_MAX) };
+      }));
+      var total = f.comment.total != null ? f.comment.total : list.length;
+      if (total > 5) out.commentCount = total;
+    }
+    var extra = {};
+    (ctx.extra || []).forEach(function (id) { if (f[id] !== undefined) extra[id] = clipValue(plainValue(f[id])); });
+    if (Object.keys(extra).length) out.fields = extra;
+    if (ctx.site && out.key) out.url = JR.siteUrl(ctx.site) + '/browse/' + out.key;
+    if (ctx.links && out.key && ctx.links[out.key]) out.headway = ctx.links[out.key];
+    return out;
+  };
+  // the read_jira tool's work: args = { jql | keys | issue, fields, maxResults,
+  // comments, nextPageToken }; ctx = { site, links }. Bad arguments reject;
+  // anything Jira (or the transport) says comes back as { error }.
+  JR.readJira = function (client, args, ctx) {
+    args = args || {}; ctx = ctx || {};
+    var modes = ['jql', 'keys', 'issue'].filter(function (k) {
+      var v = args[k];
+      return v != null && v !== '' && !(Array.isArray(v) && !v.length);
+    });
+    if (modes.length !== 1) return Promise.reject(new Error('give exactly one of jql, keys or issue'));
+    var mode = modes[0], keys = null;
+    if (mode === 'issue') keys = [args.issue];
+    if (mode === 'keys') {
+      if (!Array.isArray(args.keys)) return Promise.reject(new Error('keys must be an array of issue keys'));
+      if (args.keys.length > 20) return Promise.reject(new Error('at most 20 keys per call (use jql "key in (…)" for more)'));
+      keys = args.keys;
+    }
+    if (keys) {
+      keys = keys.map(function (k) { return String(k).trim().toUpperCase(); });
+      var bad = keys.filter(function (k) { return !/^[A-Z][A-Z0-9_]*-\d+$/.test(k); });
+      if (bad.length) return Promise.reject(new Error('not an issue key: ' + bad.join(', ')));
+    }
+    var comments = args.comments != null ? !!args.comments : mode !== 'jql';
+    var extra = Array.isArray(args.fields) ? args.fields.map(String).filter(Boolean) : [];
+    if (extra.length > 20) return Promise.reject(new Error('at most 20 extra fields per call'));
+    var max = Math.max(1, Math.min(50, Math.round(+args.maxResults) || 25));
+    return readFieldIds(client, ctx.site || '').then(function (ids) {
+      var fields = [];
+      JR.READ_FIELDS.concat(comments ? ['comment'] : [], [ids.sprint, ids.points].filter(Boolean), extra).forEach(function (x) {
+        if (fields.indexOf(x) === -1) fields.push(x);
+      });
+      var cctx = { site: ctx.site, links: ctx.links || {}, extra: extra, comments: comments };
+      function compact(iss) { return JR.compactIssue(iss, ids, cctx); }
+      if (mode === 'jql') {
+        var body = { jql: String(args.jql), fields: fields, maxResults: max };
+        if (args.nextPageToken) body.nextPageToken = String(args.nextPageToken);
+        return client.post('/rest/api/3/search/jql', body).then(function (res) {
+          var issues = (res && res.issues) || [];
+          var out = { jql: body.jql, count: issues.length, isLast: !(res && res.nextPageToken) && !(res && res.isLast === false) };
+          if (res && res.total != null) out.total = res.total;
+          if (res && res.nextPageToken) out.nextPageToken = res.nextPageToken;
+          out.issues = issues.map(compact);
+          return fitBudget(out, out.issues);
+        });
+      }
+      // one GET per key (4 in flight, results in the asked order); a missing
+      // key is reported, not fatal
+      var got = new Array(keys.length), missing = [], i = 0;
+      var q = '?fields=' + fields.map(encodeURIComponent).join(',');
+      function next() {
+        if (i >= keys.length) return Promise.resolve();
+        var at = i++, k = keys[at];
+        return client.get('/rest/api/3/issue/' + encodeURIComponent(k) + q).then(function (iss) { got[at] = compact(iss); }, function (err) {
+          if (err && err.status === 404) missing.push(k); else throw err;
+        }).then(next);
+      }
+      var lanes = [];
+      for (var l = 0; l < 4; l++) lanes.push(next());
+      return Promise.all(lanes).then(function () {
+        var found = got.filter(Boolean);
+        if (mode === 'issue') return found.length ? fitBudget(found[0], [found[0]]) : { error: 'Jira has no issue ' + keys[0] + ' (or this login cannot see it)' };
+        var out = { issues: found };
+        if (missing.length) out.notFound = missing;
+        return fitBudget(out, found);
+      });
+    }).then(null, function (err) {
+      var out = { error: errText(err) };
+      if (err && err.status) {
+        out.status = err.status;
+        if (err.status === 401) out.error += ' — the Jira login was refused; check the email and API token in Setup → Jira Integration';
+      }
+      return out;
+    });
+  };
+
   // ------------------------------------------------------------ browser UI
   function esc(s) {
     return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -1676,13 +2011,81 @@
     var c = JR.loadCreds();
     return !!(c.email && c.token);
   };
-  // login from this machine + site from the document (older setups kept the
-  // site with the login; that still works as a fallback)
+  // the host part of a site, for comparing: no scheme, path, :443, case or
+  // trailing dot — and '' when the result is not a plain host name (letters, digits, hyphens,
+  // dots, an optional :port): whitespace and backslashes are refused up front,
+  // since a browser reads "evil.com\@x.net" as evil.com
+  JR.HOST_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$/;
+  JR.siteHost = function (site) {
+    var raw = String(site == null ? '' : site).trim();
+    if (!raw || /[\s\\]/.test(raw)) return '';
+    var m = /^https?:\/\/([^\/?#]*)/i.exec(JR.siteUrl(raw));
+    var h = (m ? m[1] : '').toLowerCase().replace(/^[^@]*@/, '').replace(/:443$/, '').replace(/\.$/, '');
+    return JR.HOST_RE.test(h) ? h : '';
+  };
+  JR.invalidSiteMsg = function (raw) { return 'The project\'s Jira site isn\'t a valid address: ' + JSON.stringify(String(raw)); };
+  // The login on this machine, for the site it was saved with. The login
+  // goes only to that site: a document naming another site (or a login saved
+  // before logins kept their site) gets no email, token or site — and an
+  // error saying why — so a shared project cannot send the token elsewhere.
   JR.credsFor = function (state) {
     var c = JR.loadCreds();
-    var site = (state && state.meta && state.meta.jira && state.meta.jira.site) || c.site || '';
-    return { site: site, email: c.email || '', token: c.token || '' };
+    var docSite = (state && state.meta && state.meta.jira && state.meta.jira.site) || '';
+    var email = c.email || '', token = c.token || '';
+    if (!email || !token) return { site: JR.siteUrl(c.site || docSite), email: email, token: token };
+    var none = { site: '', email: '', token: '' };
+    if (String(docSite).trim() && !JR.siteHost(docSite)) { none.error = JR.invalidSiteMsg(docSite); return none; }
+    var dh = JR.siteHost(docSite), lh = JR.siteHost(c.site);
+    var fix = '“' + JR.BIND_LABEL + ' ' + dh + '” (Jira menu, Sync dialog or Setup → Jira)';
+    if (!lh) {
+      none.error = 'Your Jira login on this machine is not tied to a Jira site yet — ' +
+        (dh ? 'choose ' + fix : 'enter the site in Setup → Jira and press Test and use');
+      return none;
+    }
+    if (dh && dh !== lh) {
+      none.error = 'This project points at ' + dh + ' but your Jira login is for ' + lh + ' — choose ' + fix + ' to switch it';
+      return none;
+    }
+    return { site: 'https://' + lh, email: email, token: token };
   };
+  JR.BIND_LABEL = 'Use my Jira login with';
+  // why this machine's login will not be used for this project, or null
+  JR.loginProblem = function (state) { return JR.credsFor(state).error || null; };
+  // the document's site host, the one the login can be tied to ('' when none)
+  JR.bindHost = function (state) {
+    return JR.siteHost((state && state.meta && state.meta.jira && state.meta.jira.site) || '');
+  };
+  // the explicit, one-click confirm: tie this machine's login to the
+  // document's host (https). Only ever called from a button the user clicked.
+  // expectedHost = the host the clicked button showed: a project whose site
+  // changed since then binds nothing (the caller redraws with the new host)
+  JR.bindLogin = function (state, expectedHost) {
+    var h = JR.bindHost(state);
+    if (!h || !expectedHost || h !== expectedHost) { JR.refreshStatus(); return null; }
+    var c = JR.loadCreds();
+    c.site = 'https://' + h;
+    JR.saveCreds(c);
+    JR.autoFailedHash = null;
+    JR.refreshStatus();
+    return c.site;
+  };
+  // problem texts already toasted this session (auto-sync speaks up once)
+  JR.loginToasted = {};
+  // an automatic run that would need the login but cannot use it: show it in
+  // the topbar, toast once per problem text, and tell the caller to stop
+  function noteLoginProblem(state) {
+    var j = (state && state.meta && state.meta.jira) || {};
+    if (!JR.autoEnabled(state) || !JR.hasCreds() || !j.project) return false;
+    var p = JR.loginProblem(state);
+    if (!p) return false;
+    JR.refreshStatus();
+    if (!JR.loginToasted[p]) {
+      JR.loginToasted[p] = true;
+      var A = app();
+      if (A && A.toast) A.toast(p, 'err');
+    }
+    return true;
+  }
   function app() { return root.HeadwayApp; }
   function docCfg() { return cfgOf(app().ai.state(), null); }
 
@@ -1764,6 +2167,7 @@
     if (!btn) return;
     var st = JR.status(state);
     btn.className = st.kind;
+    if (st.problem) { btn.title = st.label + ': ' + st.problem; return; }
     // a filtered sync names its workstreams: "… (Platform, Data only)"
     btn.title = st.label + (st.ws && st.kind !== 'off' ? ' (' + st.ws.join(', ') + ' only)' : '') +
       (st.lastSync && st.kind !== 'busy' ? ' · synced ' + ago(st.lastSync) + (st.last ? ': ' + st.last : '') : '') +
@@ -1872,6 +2276,7 @@
     var A = app();
     if (!A || !A.ai || !A.ai.hasDoc()) return Promise.resolve(false);
     var state = A.ai.state();
+    if (noteLoginProblem(state)) return Promise.resolve(false);
     var fp = JR.autoDue(state);
     if (!fp) return JR.autoStatus().then(function () { return false; });
     var creds = JR.credsFor(state);
@@ -1956,6 +2361,7 @@
     var state = A.ai.state();
     var j = state.meta.jira || {};
     if (!JR.autoEnabled(state) || !JR.hasCreds() || !j.project) return Promise.resolve(false);
+    if (noteLoginProblem(state)) return Promise.resolve(false);
     var creds = JR.credsFor(state);
     if (!creds.site || !JR.linkedKeys(state).length) return Promise.resolve(false);
     return JR.refreshStatuses(JR.client(creds), state).then(function (fresh) {
@@ -2016,6 +2422,11 @@
     var lastLine = st.lastSync && st.kind !== 'busy' ? 'Last sync ' + ago(st.lastSync) + (st.last ? ': ' + st.last : '') : '';
     A.openDropdown(anchor, [
       { label: esc(detail), disabled: true },
+      st.problem ? { label: esc(st.problem), disabled: true } : null,
+      st.problem && st.bindHost ? { icon: 'link', label: esc(JR.BIND_LABEL + ' ' + st.bindHost), fn: function () {
+        if (JR.bindLogin(A.ai.state(), st.bindHost)) A.toast('Your Jira login is now used with ' + st.bindHost);
+        else A.toast('The project’s Jira site changed — open the Jira menu again', 'err');
+      } } : null,
       st.ws ? { label: esc('Syncing: ' + st.ws.join(', ')), disabled: true } : null,
       lastLine ? { label: esc(lastLine), disabled: true } : null,
       { sep: true },
@@ -2030,6 +2441,25 @@
     ].filter(Boolean));
   };
 
+  // which site the login is for, and the warning + one-click confirm when the project differs
+  function loginSiteHtml(st, c) {
+    if (!c.email && !c.token) return '';
+    var bound = JR.siteHost(c.site), prob = JR.loginProblem(st), bh = JR.bindHost(st);
+    return '<div class="m-hint" id="jrLoginSite">' + (bound ? 'Your login is for ' + esc(bound) + '.' : 'Your login is not tied to a site yet.') + '</div>' +
+      (prob ? '<div class="m-hint jr-warn"><i data-lucide="triangle-alert"></i> ' + esc(prob) +
+        (bh ? ' <button id="jrBind" data-host="' + esc(bh) + '">' + esc(JR.BIND_LABEL + ' ' + bh) + '</button>' : '') + '</div>' : '');
+  }
+  // Test connection never sends the login to another host silently: the
+  // button names the switch ("Test and use with <host>") when the site field
+  // is not the login's host
+  function testHost(fieldSite) {
+    var fh = JR.siteHost(fieldSite), bh = JR.siteHost(JR.loadCreds().site);
+    return fh && fh !== bh ? fh : '';
+  }
+  function testLabel(fieldSite) {
+    var h = testHost(fieldSite);
+    return h ? 'Test and use with ' + h : 'Test connection';
+  }
   JR.settingsHtml = function () {
     var st = app().ai.state();
     var c = JR.loadCreds();
@@ -2047,7 +2477,8 @@
       '<div class="m-sec"><label>API token</label>' + inp('jrToken', c.token, '', 'password') + '</div></div>' +
       '<div class="m-hint">Kept in this app’s local storage on this computer and never written to the roadmap file, so nobody who opens the file sees it. Create a token at id.atlassian.com → Security → API tokens.' +
       (desktop ? '' : ' Jira Cloud blocks browser calls; syncing works from the desktop app.') + '</div>' +
-      '<div class="p-row" style="margin-top:8px"><button id="jrTest">Test connection</button><span id="jrTestOut" class="m-hint" style="margin:0 0 0 10px"></span></div>' +
+      loginSiteHtml(st, c) +
+      '<div class="p-row" style="margin-top:8px"><button id="jrTest" data-host="' + esc(testHost(d.site || c.site)) + '">' + esc(testLabel(d.site || c.site)) + '</button><span id="jrTestOut" class="m-hint" style="margin:0 0 0 10px"></span></div>' +
       '<h2 style="margin-top:22px">Project (shared in the file) <span class="su-pill jr-saved">Saved in this project</span></h2>' +
       '<div class="m-sec"><label>Site</label>' + inp('jrSite', d.site || c.site, 'your-team.atlassian.net') + '</div>' +
       '<div class="p-grid2">' +
@@ -2098,9 +2529,26 @@
   };
   JR.wireSettings = function (host) {
     function $(sel) { return host.querySelector(sel); }
+    // editing the login keeps the site it is for: credsFor sends it nowhere
+    // else, and only an explicit button moves it
     function creds() {
-      return { email: $('#jrEmail').value.trim(), token: $('#jrToken').value.trim() };
+      return { email: $('#jrEmail').value.trim(), token: $('#jrToken').value.trim(), site: JR.loadCreds().site || '' };
     }
+    // the Test button shows (and data-host holds) the host a click would switch to
+    function relabelTest() {
+      var b = $('#jrTest'), v = $('#jrSite').value;
+      b.textContent = testLabel(v);
+      b.setAttribute('data-host', testHost(v));
+    }
+    $('#jrSite').addEventListener('input', relabelTest);
+    var bindBtn = $('#jrBind');
+    if (bindBtn) bindBtn.addEventListener('click', function () {
+      var A = app();
+      var h = bindBtn.getAttribute('data-host');
+      var done = JR.bindLogin(A.ai.state(), h);
+      if (A.toast) A.toast(done ? 'Your Jira login is now used with ' + h : 'The project’s Jira site changed — check it and try again', done ? undefined : 'err');
+      A.openSetup('jira');
+    });
     ['#jrEmail', '#jrToken'].forEach(function (sel) {
       $(sel).addEventListener('change', function () { JR.saveCreds(creds()); });
     });
@@ -2134,9 +2582,21 @@
     $('#jrTest').addEventListener('click', function () {
       var out = $('#jrTestOut');
       var c = creds();
+      var raw = $('#jrSite').value.trim();
+      var fh = JR.siteHost(raw), bh = JR.siteHost(c.site);
+      if (raw && !fh) { out.textContent = JR.invalidSiteMsg(raw); return; } // no request to a malformed address
+      var target = fh || bh;
+      if (!target || !c.email || !c.token) { out.textContent = 'Fill in site, email and token first'; return; }
+      if (target !== bh) {
+        // only the host the button showed ("Test and use with <host>"): the click is the consent
+        if ($('#jrTest').getAttribute('data-host') !== target) { relabelTest(); out.textContent = 'The site changed — check the button and press it again'; return; }
+        c.site = 'https://' + target;
+      }
       JR.saveCreds(c);
-      var full = { site: JR.siteUrl($('#jrSite').value), email: c.email, token: c.token };
-      if (!full.site || !full.email || !full.token) { out.textContent = 'Fill in site, email and token first'; return; }
+      relabelTest();
+      var ls = $('#jrLoginSite');
+      if (ls) ls.textContent = 'Your login is for ' + target + '.';
+      var full = { site: 'https://' + target, email: c.email, token: c.token };
       out.textContent = 'Connecting…';
       JR.testConnection(full, $('#jrProject').value.trim().toUpperCase()).then(function (r) {
         out.textContent = 'Connected as ' + r.user + (r.project ? ' · project “' + r.project + '”' : '');
@@ -2165,6 +2625,7 @@
         var st = app().ai.state();
         var creds = JR.credsFor(st);
         var project = (st.meta.jira && st.meta.jira.project) || '';
+        if (creds.error) { out.textContent = creds.error; return; }
         if (!creds.site || !creds.email || !creds.token || !project) { out.textContent = 'Set the login, site and project key first'; return; }
         var q = row.querySelector('.jr-psearch').value.trim() || label;
         out.textContent = 'Searching…';
@@ -2207,8 +2668,17 @@
         '<div class="m-foot">' + foot + '</div></div>';
     }
     if (!creds.site || !creds.email || !creds.token || !cfg.project) {
-      A.openModal(shell('<div class="m-hint">Add your Jira login, the site and a project key first.</div>',
-        '<button data-m="x2">Close</button><button data-m="setup" class="primary">Open Jira settings</button>'), function (host) {
+      var bh = creds.error ? JR.bindHost(A.ai.state()) : '';
+      A.openModal(shell('<div class="m-hint">' + esc(creds.error || 'Add your Jira login, the site and a project key first.') + '</div>',
+        '<button data-m="x2">Close</button><button data-m="setup"' + (bh ? '' : ' class="primary"') + '>Open Jira settings</button>' +
+        (bh ? '<button data-m="bind" class="primary">' + esc(JR.BIND_LABEL + ' ' + bh) + '</button>' : '')), function (host) {
+        var bb = host.querySelector('[data-m=bind]');
+        if (bb) bb.onclick = function () {
+          var done = JR.bindLogin(A.ai.state(), bh);
+          A.closeModal();
+          A.toast(done ? 'Your Jira login is now used with ' + bh : 'The project’s Jira site changed — check it and try again', done ? undefined : 'err');
+          JR.syncModal(); // the next step, or the dialog again with the new site
+        };
         host.querySelector('[data-m=x]').onclick = A.closeModal;
         host.querySelector('[data-m=x2]').onclick = A.closeModal;
         host.querySelector('[data-m=setup]').onclick = function () { A.closeModal(); A.openSetup('jira'); };

@@ -610,7 +610,7 @@ JR.apply(plan, client, null).then(function (result) {
   globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return RM.clone(doc); },
     commit: function (label, fn) { labels.push(label); var s = RM.clone(doc); fn(s); doc = s; } },
     toast: function (m) { toasts.push(m); } };
-  JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+  JR.loadCreds = function () { return { site: 'https://x.atlassian.net', email: 'e', token: 't' }; };
   var nk = 300;
   JR.fetchImpl = function (url, opts) {
     var path = url.replace('https://x.atlassian.net', '');
@@ -1294,7 +1294,7 @@ JR.apply(plan, client, null).then(function (result) {
       commitQuiet: function (label, fn) { quiet.push(label); var s = RM.clone(doc); fn(s); doc = s; return true; } },
       toast: function () {} };
     JR.hasCreds = function () { return true; };
-    JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+    JR.loadCreds = function () { return { site: 'https://x.atlassian.net', email: 'e', token: 't' }; };
     JR.fetchImpl = function (url, opts) {
       if (opts.method === 'POST' && /\/rest\/api\/3\/search\/jql$/.test(url)) {
         searched++;
@@ -1406,7 +1406,7 @@ JR.apply(plan, client, null).then(function (result) {
       return { doc: doc, plan: plan, afterAuto: afterAuto };
     });
   }
-  JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+  JR.loadCreds = function () { return { email: 'e', token: 't', site: 'https://x.atlassian.net' }; };
   JR.hasCreds = function () { return true; };
   var std = [{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' }, { id: '13', name: 'Bug' }];
   // (1) an older document: the mapping says "Sub-task", the team-managed project calls it "Subtask"
@@ -1543,6 +1543,182 @@ JR.apply(plan, client, null).then(function (result) {
         ok(r5.errors.some(function (e) { return /^Backlog HW-2: HW-2 is bad/.test(e); }), '…and is named in the error line');
       });
     });
+  });
+}).then(function () {
+  console.log('— adfToText (Jira rich text → plain text for the assistant)');
+  function t(text, marks) { var n = { type: 'text', text: text }; if (marks) n.marks = marks; return n; }
+  function p() { return { type: 'paragraph', content: [].slice.call(arguments) }; }
+  function doc() { return { type: 'doc', version: 1, content: [].slice.call(arguments) }; }
+  function li() { return { type: 'listItem', content: [].slice.call(arguments) }; }
+  eq(JR.adfToText(null), '', 'nothing → empty');
+  eq(JR.adfToText('plain v2 text'), 'plain v2 text', 'a string passes through');
+  eq(JR.adfToText(doc({ type: 'heading', attrs: { level: 2 }, content: [t('Goal')] }, p(t('One')), p(t('Two')))),
+    '## Goal\n\nOne\n\nTwo', 'headings and paragraphs, blank line between blocks');
+  eq(JR.adfToText(doc({ type: 'bulletList', content: [
+    li(p(t('a')), { type: 'orderedList', attrs: { order: 3 }, content: [li(p(t('x'))), li(p(t('y')))] }),
+    li(p(t('b')))] })),
+  '- a\n  3. x\n  4. y\n- b', 'nested bullet / numbered lists indent and number from attrs.order');
+  eq(JR.adfToText(doc({ type: 'taskList', attrs: { localId: 'l' }, content: [
+    { type: 'taskItem', attrs: { state: 'DONE' }, content: [t('shipped')] },
+    { type: 'taskItem', attrs: { state: 'TODO' }, content: [t('pending')] },
+    { type: 'taskList', content: [{ type: 'taskItem', attrs: { state: 'TODO' }, content: [t('sub')] }] }] })),
+  '☑ shipped\n☐ pending\n  ☐ sub', 'task lists tick ☑ / ☐, nested ones indent');
+  eq(JR.adfToText(doc(p(t('see '), t('the spec', [{ type: 'link', attrs: { href: 'https://x.io/s' } }]), t(' and '),
+    t('https://x.io/a', [{ type: 'link', attrs: { href: 'https://x.io/a' } }])))),
+  'see the spec (https://x.io/s) and https://x.io/a', 'links read "text (url)", a bare url once');
+  eq(JR.adfToText(doc(p({ type: 'mention', attrs: { id: 'acc1', text: '@Ada Lovelace' } }, t(' and '), { type: 'mention', attrs: { id: 'acc2', text: 'Bob' } },
+    { type: 'hardBreak' }, t('next')))), '@Ada Lovelace and @Bob\nnext', 'mentions read @name; hard breaks are newlines');
+  eq(JR.adfToText(doc(p(t('run '), t('make test', [{ type: 'code' }])), { type: 'codeBlock', attrs: { language: 'js' }, content: [t('var a = 1;\nvar b = 2;')] })),
+    'run `make test`\n\n```js\nvar a = 1;\nvar b = 2;\n```', 'inline code and code blocks');
+  eq(JR.adfToText(doc({ type: 'table', content: [
+    { type: 'tableRow', content: [{ type: 'tableHeader', content: [p(t('Name'))] }, { type: 'tableHeader', content: [p(t('State'))] }] },
+    { type: 'tableRow', content: [{ type: 'tableCell', content: [p(t('A|B'))] }, { type: 'tableCell', content: [p(t('done'))] }] }] })),
+  '| Name | State |\n| --- | --- |\n| A\\|B | done |', 'tables are pipe rows (header separator, pipes escaped)');
+  eq(JR.adfToText(doc({ type: 'blockquote', content: [p(t('quoted'))] }, { type: 'rule' }, p({ type: 'status', attrs: { text: 'BLOCKED' } }, t(' '), { type: 'emoji', attrs: { shortName: ':smile:', text: '😄' } }))),
+    '> quoted\n\n---\n\n[BLOCKED] 😄', 'quotes, rules, status lozenges and emoji');
+  // robustness: null children, runaway nesting, expand titles
+  eq(JR.adfToText(doc(null, p(t('a'), null), { type: 'bulletList', content: [null, li(null, p(t('b'))), { type: 'listItem' }] },
+    { type: 'table', content: [null, { type: 'tableRow', content: [null, { type: 'tableCell', content: [null, p(t('c'))] }] }] })),
+  'a\n\n- b\n-\n\n| c |', 'null nodes anywhere are skipped');
+  var deep = p(t('bottom'));
+  for (var d = 0; d < 400; d++) deep = { type: 'blockquote', content: [deep] };
+  var flat = JR.adfToText(doc(deep));
+  ok(/bottom/.test(flat) && flat.split('>').length < 70, 'runaway nesting stops recursing and keeps the text');
+  var deepList = { type: 'bulletList', content: [li(p(t('leaf')))] };
+  for (var d2 = 0; d2 < 400; d2++) deepList = { type: 'bulletList', content: [li(p(t('n' + d2)), deepList)] };
+  var flatL = JR.adfToText(doc(deepList));
+  ok(/leaf/.test(flatL) && /n0/.test(flatL), 'deep lists keep every item\'s text');
+  eq(JR.adfToText(doc({ type: 'expand', attrs: { title: 'Details' }, content: [p(t('inside'))] })), '**Details**\n\ninside', 'an expand keeps its title');
+
+  console.log('— credentials only go to the login\'s site');
+  var keepLoad = JR.loadCreds, keepSave = JR.saveCreds, keepHas = JR.hasCreds;
+  JR.hasCreds = function () { var c = JR.loadCreds(); return !!(c.email && c.token); };
+  function docOn(site) { return { meta: { jira: site ? { site: site } : {} } }; }
+  JR.loadCreds = function () { return { site: 'https://x.atlassian.net', email: 'e', token: 't' }; };
+  eq(JR.credsFor(docOn('X.atlassian.net/')), { site: 'https://x.atlassian.net', email: 'e', token: 't' }, 'same host (case, scheme, slash aside) → the login');
+  eq(JR.credsFor(docOn('')).site, 'https://x.atlassian.net', 'no document site → the login\'s site');
+  var bad = JR.credsFor(docOn('https://evil.example.com'));
+  eq([bad.site, bad.email, bad.token], ['', '', ''], 'another site gets no email, token or site');
+  eq(bad.error, 'This project points at evil.example.com but your Jira login is for x.atlassian.net — choose “Use my Jira login with evil.example.com” (Jira menu, Sync dialog or Setup → Jira) to switch it',
+    '…and says why, naming the one-click fix');
+  eq(JR.loginProblem(docOn('https://evil.example.com')), bad.error, 'loginProblem is that message');
+  eq(JR.loginProblem(docOn('https://x.atlassian.net')), null, 'loginProblem is null when the sites agree');
+  eq(JR.bindHost(docOn('https://evil.example.com/path')), 'evil.example.com', 'bindHost names the document\'s host');
+  ok(JR.credsFor(docOn('https://x.atlassian.net.evil.com')).error, 'a lookalike host is another site');
+  JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+  var unbound = JR.credsFor(docOn('https://x.atlassian.net'));
+  ok(!unbound.token && !unbound.site && /not tied to a Jira site/.test(unbound.error) && /Use my Jira login with x\.atlassian\.net/.test(unbound.error), 'a login saved without a site sends nothing and names the fix');
+  ok(/not tied to a Jira site/.test(JR.loginProblem(docOn(''))) && JR.bindHost(docOn('')) === '', 'no site anywhere: a problem, nothing to bind to');
+  JR.loadCreds = function () { return {}; };
+  ok(!JR.credsFor(docOn('https://x.atlassian.net')).error, 'no login, no error (callers say "not connected")');
+  eq(JR.loginProblem(docOn('https://x.atlassian.net')), null, '…and no login problem');
+
+  // binding: only on an explicit call, to the normalised https host
+  var store = { site: 'https://x.atlassian.net', email: 'e', token: 't' };
+  JR.loadCreds = function () { return JSON.parse(JSON.stringify(store)); };
+  JR.saveCreds = function (c) { store = JSON.parse(JSON.stringify(c)); };
+  var evilDoc = { meta: { title: 'E', jira: { site: 'http://Evil.example.com/x', project: 'HW', lastSync: '2026-12-01T00:00:00Z', auto: true } }, items: [{ id: 'q', num: 1, feature: 'Q', jiraKey: 'HW-1' }] };
+  eq(store.site, 'https://x.atlassian.net', 'reading never rebinds');
+  var st0 = JR.status(evilDoc);
+  eq([st0.kind, st0.label], ['error', 'Jira login needs attention'], 'the status shows the login problem');
+  ok(/evil\.example\.com/.test(st0.problem), '…with the full message');
+  var calls12 = 0, toasts12 = [];
+  JR.fetchImpl = function () { calls12++; return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve('{}'); } }); };
+  globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return JSON.parse(JSON.stringify(evilDoc)); },
+    commit: function () {}, commitQuiet: function () { return true; } }, toast: function (m, k) { toasts12.push(m); } };
+  JR.loginToasted = {};
+  return JR.autoTick().then(function () {
+    return JR.autoTick();
+  }).then(function () {
+    return JR.autoStatus();
+  }).then(function () {
+    eq(calls12, 0, 'auto-sync and status refresh send nothing to the other site');
+    eq(toasts12.length, 1, 'the problem is toasted once per session, not every tick');
+    ok(/Use my Jira login with evil\.example\.com/.test(toasts12[0] || ''), '…and names the fix');
+    eq(JR.bindLogin(evilDoc), null, 'bindLogin without the host the button showed binds nothing');
+    eq(JR.bindLogin(evilDoc, 'third.example.com'), null, 'the site changed after the button was drawn: nothing bound');
+    eq(store.site, 'https://x.atlassian.net', '…the login keeps its site');
+    eq(JR.bindLogin(evilDoc, 'evil.example.com'), 'https://evil.example.com', 'bindLogin ties the login to the host the button showed, https');
+    eq(store, { site: 'https://evil.example.com', email: 'e', token: 't' }, '…keeping email and token');
+    eq(JR.loginProblem(evilDoc), null, '…and the problem is gone');
+    eq(JR.bindLogin(docOn(''), ''), null, 'nothing to bind to without a document site');
+
+    // strict host validation
+    var good = { 'x.atlassian.net': 'x.atlassian.net', 'X.Atlassian.NET': 'x.atlassian.net', 'https://x.atlassian.net./': 'x.atlassian.net',
+      'https://me@x.atlassian.net/': 'x.atlassian.net', 'https://x.atlassian.net#frag': 'x.atlassian.net', 'https://x.atlassian.net/%2Fevil': 'x.atlassian.net',
+      'https://x.atlassian.net:443': 'x.atlassian.net', 'jira.corp.example:8443': 'jira.corp.example:8443', ' x.atlassian.net ': 'x.atlassian.net' };
+    Object.keys(good).forEach(function (k) { eq(JR.siteHost(k), good[k], 'siteHost ' + JSON.stringify(k)); });
+    ['https://evil.com\\@x.atlassian.net', 'x.atlassian.net\tevil.com', 'evil.com x.atlassian.net', 'x.atlassian.net%2Fevil', 'localhost', 'https://', 'a..b', 'x.atlassian.net:44x']
+      .forEach(function (k) { eq(JR.siteHost(k), '', 'siteHost refuses ' + JSON.stringify(k)); });
+    var badDoc = { meta: { jira: { site: 'evil.com x.atlassian.net', project: 'HW' } }, items: [] };
+    var bc = JR.credsFor(badDoc);
+    eq([bc.site, bc.email, bc.token], ['', '', ''], 'an invalid project site gets no login');
+    eq(bc.error, 'The project\'s Jira site isn\'t a valid address: "evil.com x.atlassian.net"', '…and says so');
+    eq(JR.bindHost(badDoc), '', '…with nothing to bind to');
+    eq(JR.bindLogin(badDoc, ''), null, '…and bindLogin refuses');
+    var bs = JR.status(badDoc);
+    ok(bs.kind === 'error' && !bs.bindHost && /isn't a valid address/.test(bs.problem), 'the status shows it, with no bind action');
+    delete globalThis.HeadwayApp;
+    JR.fetchImpl = null;
+    JR.loadCreds = keepLoad; JR.saveCreds = keepSave; JR.hasCreds = keepHas;
+  }).then(function () {
+  console.log('— read_jira result budget');
+  var bigText = new Array(3901).join('d');
+  function bigIssue(n, opts) {
+    opts = opts || {};
+    var body = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: bigText }] }] };
+    var links = [];
+    for (var k = 0; k < (opts.links || 0); k++) links.push({ type: { name: 'Relates', outward: 'relates to', inward: 'relates to' }, outwardIssue: { key: 'OT-' + k, fields: { summary: 'A linked issue with a fairly long summary ' + k, status: { name: 'To Do' } } } });
+    return { key: 'HW-' + n, fields: { summary: opts.summary || 'S' + n, description: body, customfield_1: new Array(9001).join('x'), issuelinks: links,
+      comment: { total: 5, comments: [1, 2, 3, 4, 5].map(function () { return { author: { displayName: 'A' }, body: body }; }) } } };
+  }
+  function fakeClient(issues) {
+    return { get: function (path) { return path === '/rest/api/3/field' ? Promise.resolve([]) : Promise.resolve(issues[0]); },
+      post: function () { return Promise.resolve({ issues: issues, nextPageToken: 'n2' }); } };
+  }
+  function many(n, opts) { var o = []; for (var b = 1; b <= n; b++) o.push(bigIssue(b, opts)); return o; }
+  var fifty = many(50);
+  return JR.readJira(fakeClient(fifty.slice(0, 1)), { issue: 'HW-1', fields: ['customfield_1'] }, { site: 'budget-a' }).then(function (one) {
+    eq(one.fields.customfield_1.length < 4100 && /truncated/.test(one.fields.customfield_1), true, 'extra field values are clipped like descriptions');
+    ok(one.comments.length === 5, 'a single issue under budget keeps its comments');
+    ok(!one.note, 'nothing dropped, no note');
+    var ids = []; for (var f = 0; f < 21; f++) ids.push('customfield_' + f);
+    return JR.readJira(fakeClient(fifty), { jql: 'x', fields: ids }, { site: 'budget-a' }).then(function () { ok(false, '21 fields rejected'); },
+      function (e) { ok(/at most 20 extra fields/.test(e.message), 'at most 20 extra field ids'); });
+  }).then(function () {
+    return JR.readJira(fakeClient(fifty.slice(0, 12)), { jql: 'x', comments: true }, { site: 'budget-a' });
+  }).then(function (mid) {
+    var size = JSON.stringify(mid).length;
+    ok(size <= JR.READ_BUDGET, 'result fits the budget (' + size + ')');
+    eq(mid.issues.length, 12, 'every issue still there');
+    ok(mid.issues.every(function (i) { return !i.comments; }), 'comments are dropped first');
+    ok(mid.issues[0].description.length === 3900, 'descriptions untouched when dropping comments was enough');
+    ok(/comments/.test(mid.note || '') && !/description|fields|links|left out/.test(mid.note), 'the note names only what changed (' + mid.note + ')');
+    ok(!mid.truncated, 'not truncated');
+    return JR.readJira(fakeClient(fifty.slice(0, 30)), { jql: 'x', comments: true }, { site: 'budget-a' });
+  }).then(function (more) {
+    ok(JSON.stringify(more).length <= JR.READ_BUDGET, 'fits after shortening descriptions');
+    eq(more.issues.length, 30, '…with every issue');
+    ok(more.issues[0].description.length < 1000, 'descriptions shortened second');
+    return JR.readJira(fakeClient(fifty), { jql: 'x', fields: ['customfield_1'], maxResults: 50 }, { site: 'budget-a' });
+  }).then(function (flds) {
+    ok(JSON.stringify(flds).length <= JR.READ_BUDGET, 'fits after dropping extra fields');
+    eq(flds.issues.length, 50, '…with every issue');
+    ok(flds.issues.every(function (i) { return !i.fields; }), 'extra fields dropped third');
+    ok(/extra fields/.test(flds.note) && !/links|left out/.test(flds.note), 'the note says so, and only so far');
+    return JR.readJira(fakeClient(many(30, { links: 60 })), { jql: 'x' }, { site: 'budget-a' });
+  }).then(function (lk) {
+    ok(JSON.stringify(lk).length <= JR.READ_BUDGET, 'fits after trimming links');
+    eq(lk.issues.length, 30, '…with every issue');
+    ok(lk.issues[0].links.length === 10 && lk.issues[0].linkCount === 60, 'links trimmed to 10, with the full count');
+    ok(/links/.test(lk.note) && !/left out/.test(lk.note), 'the note names the link trim');
+    return JR.readJira(fakeClient(many(50, { summary: new Array(3001).join('s') })), { jql: 'x', maxResults: 50 }, { site: 'budget-a' });
+  }).then(function (all) {
+    ok(JSON.stringify(all).length <= JR.READ_BUDGET, 'fits after dropping issues');
+    ok(all.truncated === true && all.issues.length < 50 && all.issues.length > 0, 'issues stop being added, truncated: true');
+    eq(all.omitted.length + all.issues.length, 50, 'the left-out keys are listed');
+    ok(/narrow the JQL|maxResults/.test(all.note), 'the note says to narrow the JQL or page smaller');
+  });
   });
 }).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
