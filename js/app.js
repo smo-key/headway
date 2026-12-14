@@ -129,7 +129,6 @@
   var deferredExternal = []; // peer envelopes held back while a drag touches their entity
   var peers = {};            // userId → presence object as read (own id / stale / other plans filtered at derive time)
   var peerByItem = {};       // itemId → [{id, name}] live peers on that row (derived from peers)
-  var peerSig = '';          // canonical string of peerByItem: chips are patched only when it changes
   var presenceOn = false;    // heartbeat armed (bundle mode, desktop only)
   var presenceTimer = null;  // next heartbeat (self-rearming timeout: the test harness caps timeouts, not intervals)
   var presenceThrottle = null; // pending selection-change write
@@ -1481,7 +1480,7 @@
   }
   function startPresence() {
     stopPresenceTimers();
-    peers = {}; peerByItem = {}; peerSig = ''; nudgedAt = {};
+    peers = {}; peerByItem = {}; nudgedAt = {};
     presenceSig = ''; presenceLastAt = 0;
     if (!window.HeadwayDesktop || typeof HeadwayDesktop.writePresence !== 'function') return;
     presenceOn = true;
@@ -1496,7 +1495,7 @@
   // it too, but this runs BEFORE the session resets, after any write in flight
   function stopPresence(dir, uid) {
     stopPresenceTimers();
-    peers = {}; peerByItem = {}; peerSig = ''; nudgedAt = {};
+    peers = {}; peerByItem = {}; nudgedAt = {};
     presenceSig = '';
     if (!dir || !window.HeadwayDesktop || typeof HeadwayDesktop.removePresence !== 'function') return Promise.resolve();
     return presenceWrite.then(function () {
@@ -1520,34 +1519,6 @@
       });
     });
     peerByItem = by;
-    var sig = JSON.stringify(by);
-    if (sig !== peerSig) { peerSig = sig; renderPresence(); }
-  }
-  // initials chips for the peers on one row (the .avatar.sm look, ringed);
-  // at most three bubbles — the last becomes +N when more are here
-  function presenceChips(itemId) {
-    var list = peerByItem[itemId] || [];
-    if (!list.length) return '';
-    var max = 3, shown = list.length > max ? max - 1 : list.length, out = '';
-    list.slice(0, shown).forEach(function (p) {
-      out += '<span class="avatar sm presence" title="' + esc(p.name + ' is here') + '" style="background:' +
-        RM.avatarColor(p.name) + '">' + esc(RM.initialsOf(p.name)) + '</span>';
-    });
-    if (list.length > shown) {
-      var rest = list.slice(shown).map(function (p) { return p.name; });
-      out += '<span class="avatar sm more presence" title="' + esc(rest.join(', ') + ' are here') + '">+' + rest.length + '</span>';
-    }
-    return out;
-  }
-  function presenceSlot(itemId) { return '<span class="r-presence">' + presenceChips(itemId) + '</span>'; }
-  // patch the chips in place — a peer moving between rows is not a document
-  // change and must not cost a full render (or disturb an edit in progress)
-  function renderPresence() {
-    $$('.row.item[data-id] .r-presence', rowsEl).forEach(function (slot) {
-      var row = slot.closest('.row');
-      var html = presenceChips(row ? row.dataset.id : '');
-      if (slot.innerHTML !== html) slot.innerHTML = html;
-    });
   }
   // a flush touches an item a peer is on: say so, once per item per minute.
   // Advisory — the write goes ahead regardless (the merge is deterministic)
@@ -5628,7 +5599,6 @@
         return plColsVisible().map(function (k) { return chips[k]; }).join('');
       })()) +
       warnBadge(it) +
-      presenceSlot(it.id) +
       '</div>' +
       '<div class="row-lane">' + laneInner + dlHtml + '</div>' +
       '</div>');
