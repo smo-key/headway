@@ -211,10 +211,13 @@
     // frames: the root, then open lists and list items
     var stack = [root], runs = null, marks = [];
     function top() { return stack[stack.length - 1]; }
+    // ends the current paragraph at a block boundary; marks left open by
+    // unclosed tags end with it
     function flush() {
       var p = runs && paragraphOf(runs);
       if (p) top().content.push(p);
       runs = null;
+      marks = [];
     }
     function open(node) { flush(); stack.push(node); }
     function pop() {
@@ -257,7 +260,17 @@
       } else if (tag === 'br') inline({ br: true });
       else if (tag === 'ul' || tag === 'ol') {
         if (end) close(isList);
-        else open({ type: tag === 'ul' ? 'bulletList' : 'orderedList', content: [] });
+        else {
+          // a list straight inside a list (pasted HTML does this) nests
+          // under the previous item; ADF lists hold only list items
+          flush();
+          if (isList(top())) {
+            var items = top().content, prev = items[items.length - 1];
+            if (prev && isItem(prev)) stack.push(items.pop());
+            else stack.push({ type: 'listItem', content: [] });
+          }
+          open({ type: tag === 'ul' ? 'bulletList' : 'orderedList', content: [] });
+        }
       } else if (tag === 'li') {
         if (end || isItem(top())) close(isItem);
         if (!end) {
@@ -1159,6 +1172,9 @@
     });
     var ej = state.epicJira || {};
     parts.push(Object.keys(ej).sort().map(function (k) { return k + '=' + ej[k]; }).join(','));
+    // the description format pushed to Jira: bumping it resyncs every
+    // document once (adf1: rich text as formatted ADF, spec §4)
+    parts.push('adf1');
     var str = parts.join('\n');
     // FNV-1a keeps the stored value short
     var h = 0x811c9dc5;

@@ -483,13 +483,16 @@ JR.apply(plan, client, null).then(function (result) {
   // deps are stored by id now, but the fingerprint hashes their NUMBERS (the
   // display form) exactly as v1.0.13 did: a doc synced with v1.0.13 still
   // reads clean after its deps migrate to ids (ac098f73:117 = v1.0.13's own
-  // JR.fingerprint over this document, recorded from c3e8da5)
+  // JR.fingerprint over this document, recorded from c3e8da5).
+  // The value moved deliberately with the ADF description format (spec §4:
+  // every document resyncs once): 7a60a53b:122 is that same v1.0.13 string
+  // plus the "\nadf1" format token (117 + 5), so deps still hash by number.
   var v113 = RM.normalizeState({ meta: { title: 'T', timelineStart: '2026-07-27', numWeeks: 20 }, phases: [{ id: 'p1', name: 'P' }],
     items: [{ id: 'a', num: 1, phaseId: 'p1', feature: 'Alpha', jiraKey: 'HW-1', startDay: 0, durDays: 5 },
       { id: 'b', num: 2, phaseId: 'p1', feature: 'Beta', jiraKey: 'HW-2', deps: [1], stories: [{ id: 's1', num: 3, title: 'one', jiraKey: 'HW-3' }] },
       { id: 'c', num: 4, phaseId: 'p1', feature: 'Gamma', deps: [2, 1] }] });
   eq(v113.items[2].deps, ['b', 'a'], 'setup: the v1.0.13 deps migrated to ids');
-  eq(JR.fingerprint(v113), 'ac098f73:117', 'a v1.0.13-shaped doc keeps its v1.0.13 fingerprint after the migration');
+  eq(JR.fingerprint(v113), '7a60a53b:122', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 format token)');
   eq(JR.status(state).kind, 'off', 'no credentials on this machine reads as off');
   JR.hasCreds = function () { return true; };
   eq(JR.status(state).kind, 'never', 'credentials + project but no sync yet');
@@ -608,6 +611,12 @@ JR.apply(plan, client, null).then(function (result) {
   ], 'heading line + bullet list with bold lead-ins; the empty div is dropped');
   eq(conv('<ul><li>a<ul><li>b</li></ul></li></ul>'), [{ type: 'bulletList', content: [{ type: 'listItem', content: [
     P(T('a')), { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('b'))] }] }] }] }], 'nested lists stay nested');
+  eq(conv('<ul><li>a</li><ul><li>b</li></ul></ul>'), [{ type: 'bulletList', content: [{ type: 'listItem', content: [
+    P(T('a')), { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('b'))] }] }] }] }], 'a list directly inside a list nests under the previous item');
+  eq(conv('<ul><ul><li>b</li></ul></ul>'), [{ type: 'bulletList', content: [{ type: 'listItem', content: [
+    { type: 'paragraph', content: [] }, { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('b'))] }] }] }] }],
+    'a list directly inside a list with no item gets an item with an empty lead paragraph');
+  eq(conv('<p><b>x</p><p>y</p>'), [P(T('x', B)), P(T('y'))], 'an unclosed mark ends at the block boundary');
   eq(conv('<ol><li>one</li></ol>'), [{ type: 'orderedList', content: [{ type: 'listItem', content: [P(T('one'))] }] }], 'ol becomes orderedList');
   eq(conv('<i>a</i> <em>b</em><u>c</u><s>d</s>'), [P(T('a', [{ type: 'em' }]), T(' '), T('b', [{ type: 'em' }]), T('c', [{ type: 'underline' }]), T('d', [{ type: 'strike' }]))],
     'i/em, u and s become em, underline and strike');
@@ -651,7 +660,6 @@ JR.apply(plan, client, null).then(function (result) {
   var fp1 = RM.clone(state); RM.itemById(fp1, 'a').description = '<p>make it <b>work</b></p>';
   ok(JR.fingerprint(fp0) !== JR.fingerprint(fp1), 'a formatting-only change alters the fingerprint');
   ok(JR.fingerprint(fp0, ['Data']) !== JR.fingerprint(fp1, ['Data']), '…and the workstream-scoped fingerprint');
-
   var empties = 0;
   (function walk(n) {
     if (Array.isArray(n)) { n.forEach(walk); return; }
