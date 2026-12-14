@@ -555,12 +555,16 @@ JR.apply(plan, client, null).then(function (result) {
   // 82ac68d6:201 adds each item's and story's type (3 × "feature"+sep,
   // "story"+sep: +30) and the type mapping line
   // "\nepic=Epic,feature=Story,story=Sub-task,task=Task" (+49).
+  // And once more with field mapping (fm1): 0ab8876c:285 is that string plus
+  // "\nfm1", one line per item (num, AC, custom values, story sizes), the
+  // scope columns, the size scales, the field map and the refused fields —
+  // every document resyncs once so text moves to its matched Jira field.
   var v113 = RM.normalizeState({ meta: { title: 'T', timelineStart: '2026-07-27', numWeeks: 20 }, phases: [{ id: 'p1', name: 'P' }],
     items: [{ id: 'a', num: 1, phaseId: 'p1', feature: 'Alpha', jiraKey: 'HW-1', startDay: 0, durDays: 5 },
       { id: 'b', num: 2, phaseId: 'p1', feature: 'Beta', jiraKey: 'HW-2', deps: [1], stories: [{ id: 's1', num: 3, title: 'one', jiraKey: 'HW-3' }] },
       { id: 'c', num: 4, phaseId: 'p1', feature: 'Gamma', deps: [2, 1] }] });
   eq(v113.items[2].deps, ['b', 'a'], 'setup: the v1.0.13 deps migrated to ids');
-  eq(JR.fingerprint(v113), '82ac68d6:201', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 token, types and type mapping)');
+  eq(JR.fingerprint(v113), '0ab8876c:285', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 token, types, type mapping and the fm1 field-mapping lines)');
   eq(JR.status(state).kind, 'off', 'no credentials on this machine reads as off');
   JR.hasCreds = function () { return true; };
   eq(JR.status(state).kind, 'never', 'credentials + project but no sync yet');
@@ -1898,6 +1902,162 @@ JR.apply(plan, client, null).then(function (result) {
     return JR.fetchRemote(fc, ['HW-6']).then(function (rm) {
       ok(/fields=summary,status,issuetype,parent$/.test(got[0]), 'fetchRemote asks for the parent');
       eq(rm['HW-6'].parent, 'HW-5', 'fetchRemote stores the parent key');
+    });
+  });
+}).then(function () {
+  console.log('— field mapping');
+  function fmState(jira) {
+    return RM.normalizeState({
+      meta: { title: 'FM', timelineStart: '2026-07-27', numWeeks: 10, storySizeScheme: 'fibonacci',
+        itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Story' },
+          { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Task' }],
+        hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story'] }] },
+        scopeCols: [{ key: 'description' }, { key: 'ac', scope: 'story' }, { key: 'enables' }, { key: 'notes' }, { key: 'cRisk', label: 'Risk level' }, { key: 'cDue', label: 'Target date' }],
+        jira: Object.assign({ project: 'HW', pushStories: true, pushEpics: false }, jira || {}) },
+      phases: [{ id: 'p1', name: 'P' }],
+      items: [{ id: 'f1', num: 1, phaseId: 'p1', feature: 'Feat', description: '<p>Feature body</p>', enables: '<p>Enables text</p>', notes: '<p>Some notes</p>',
+        custom: { cRisk: 'High', cDue: '2026-09-01' },
+        stories: [{ id: 'st1', num: 10, title: 'Story', type: 'story', size: '5', description: '<p>Story body</p>', ac: '<ul><li>Given a user</li></ul>', custom: { cRisk: 'Medium' } }] }]
+    });
+  }
+  var FMF = JR.fieldCatalog([
+    { id: 'summary', name: 'Summary', custom: false, schema: { type: 'string', system: 'summary' } },
+    { id: 'customfield_1', name: 'Acceptance Criteria', custom: true, schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textarea' } },
+    { id: 'customfield_2', name: 'Notes', custom: true, schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textfield' } },
+    { id: 'customfield_3', name: 'Story Points', custom: true, schema: { type: 'number', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:float' } },
+    { id: 'customfield_4', name: 'Risk Level', custom: true, schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' } },
+    { id: 'customfield_5', name: 'Target date', custom: true, schema: { type: 'date', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:datepicker' } },
+    { id: 'customfield_6', name: 'Other text', custom: true, schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textarea' } },
+    { id: 'customfield_7', name: 'Weird', custom: true, schema: { type: 'any', custom: 'x.y:z' } }
+  ]);
+  eq(FMF.map(function (f) { return f.id; }).sort(), ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_4', 'customfield_5', 'customfield_6'], 'the catalog keeps custom fields Headway can fill');
+  var allOn = {};
+  ['customfield_1', 'customfield_2', 'customfield_3', 'customfield_5', 'customfield_6'].forEach(function (id) { allOn[id] = {}; });
+  allOn.customfield_4 = { allowedValues: [{ value: 'Low', id: '1' }, { value: 'Medium', id: '2' }, { value: 'High', id: '3' }] };
+  function fmInfo(screens) {
+    return { remote: {}, types: { byKey: { epic: { name: 'Epic', id: '1', hierarchyLevel: 1 }, feature: { name: 'Story', id: '10' }, story: { name: 'Task', id: '11' } }, known: true, notes: [] },
+      startField: null, accounts: {}, board: null, notes: [], fields: FMF, screens: screens === undefined ? { 10: allOn, 11: allOn } : screens };
+  }
+  function descText(f) { return JR.adfToText(f.description); }
+  var fs0 = fmState(), fcfg = JR.cfgOf(fs0, {});
+  var fp1 = JR.plan(fs0, fcfg, fmInfo());
+  var sf1 = fp1.stories[0].fields, ff1 = fp1.features[0].fields;
+  eq(sf1.customfield_1, JR.adfDoc(JR.htmlToAdf('<ul><li>Given a user</li></ul>')), 'AC lands in the Acceptance Criteria (textarea) field as ADF');
+  ok(!/Acceptance criteria|Given a user/.test(descText(sf1)), '…and the story description no longer carries it');
+  ok(/Story body/.test(descText(sf1)), '…the description itself stays');
+  eq(sf1.customfield_3, 5, 'a numeric story size lands in Story Points');
+  eq(sf1.customfield_4, { value: 'Medium' }, 'a select field takes the matching allowed option');
+  eq(ff1.customfield_2, 'Some notes', 'a single-line text field takes plain text');
+  ok(!/Some notes/.test(descText(ff1)) && /Enables text/.test(descText(ff1)), 'mapped Notes leave the feature description; unmapped Enables stay as a section');
+  eq(ff1.customfield_4, { value: 'High' }, 'a custom scope column maps by its label (Risk level ↔ Risk Level)');
+  eq(ff1.customfield_5, '2026-09-01', 'a date column lands in a date field as ISO');
+  // long text into a single-line field is truncated
+  var fsL = fmState(); fsL.items[0].notes = '<p>' + new Array(300).join('x') + '</p>';
+  var lv = JR.plan(fsL, fcfg, fmInfo()).features[0].fields.customfield_2;
+  ok(lv.length === 255 && lv.slice(-1) === '…', 'text over 255 characters is cut with an ellipsis');
+  // no match in options -> stays in the description
+  var fsN = fmState(); fsN.items[0].custom.cRisk = 'Catastrophic';
+  var fN = JR.plan(fsN, fcfg, fmInfo()).features[0].fields;
+  ok(fN.customfield_4 === undefined && /Risk level/.test(descText(fN)) && /Catastrophic/.test(descText(fN)), 'a value with no matching option stays in the description');
+  // non-numeric into a number field
+  var fsS = fmState(); fsS.items[0].stories[0].size = '';
+  ok(!('customfield_3' in JR.plan(fsS, fcfg, fmInfo()).stories[0].fields), 'an empty size sends nothing on create');
+  // field not on the screen
+  var noAc = {}; Object.keys(allOn).forEach(function (k) { if (k !== 'customfield_1') noAc[k] = allOn[k]; });
+  var fpS = JR.plan(fs0, fcfg, fmInfo({ 10: allOn, 11: noAc }));
+  ok(fpS.stories[0].fields.customfield_1 === undefined && /Given a user/.test(descText(fpS.stories[0].fields)), 'a field off the issue type’s screen: the text stays in the description');
+  ok(fpS.notes.some(function (n) { return /Acceptance criteria isn.t on the Task screen in HW — kept in the description/.test(n); }), '…with a plan note');
+  // unknown screens: assume it is there
+  var fpU = JR.plan(fs0, fcfg, fmInfo(null));
+  eq(fpU.stories[0].fields.customfield_1 != null, true, 'unknown screens: the matched field is used');
+  // no catalog at all: everything in the description
+  var infoNoF = fmInfo(); delete infoNoF.fields;
+  var fpNF = JR.plan(fs0, fcfg, infoNoF);
+  ok(/Given a user/.test(descText(fpNF.stories[0].fields)) && /Some notes/.test(descText(fpNF.features[0].fields)) && /Risk level/.test(descText(fpNF.features[0].fields)),
+    'without Jira’s field list, AC, notes and custom columns are description sections');
+  // explicit choices
+  var fsD = fmState({ fieldMap: { ac: 'desc' } });
+  var sD = JR.plan(fsD, JR.cfgOf(fsD, {}), fmInfo()).stories[0].fields;
+  ok(sD.customfield_1 === undefined && /Acceptance criteria/.test(descText(sD)), 'fieldMap desc keeps AC in the description');
+  var fsE = fmState({ fieldMap: { ac: 'customfield_6' } });
+  var sE = JR.plan(fsE, JR.cfgOf(fsE, {}), fmInfo()).stories[0].fields;
+  ok(sE.customfield_6 && sE.customfield_1 === undefined, 'an explicit field id overrides the automatic match');
+  var fsX = fmState({ fieldMap: { ac: 'customfield_999' } });
+  var pX = JR.plan(fsX, JR.cfgOf(fsX, {}), fmInfo());
+  ok(/Given a user/.test(descText(pX.stories[0].fields)) && pX.notes.some(function (n) { return /customfield_999/.test(n); }), 'a chosen field Jira no longer has: description + note');
+  // records gate mapped fields like any other
+  var fsR = fmState(); fsR.items[0].jiraKey = 'HW-1'; fsR.items[0].stories[0].jiraKey = 'HW-2';
+  var p0 = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo());
+  var u2 = p0.updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  ok(u2 && u2.fields.customfield_1 && u2.fields.description, 'upgrade: an already-synced story sends the new field and its slimmer description once');
+  fsR.meta.jira.sent = { 'HW-2': u2.record, 'HW-1': p0.updates.filter(function (u) { return u.key === 'HW-1'; })[0].record };
+  var p1b = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo());
+  ok(!p1b.updates.some(function (u) { return u.changed; }), 'after that, nothing is sent until Headway changes');
+  fsR.items[0].stories[0].ac = '<p>Changed</p>';
+  var u2c = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo()).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  eq(Object.keys(u2c.fields), ['customfield_1'], 'an AC edit sends only the AC field');
+  fsR.items[0].stories[0].ac = '';
+  var u2d = JR.plan(fsR, JR.cfgOf(fsR, {}), fmInfo()).updates.filter(function (u) { return u.key === 'HW-2'; })[0];
+  ok(u2d && u2d.fields.customfield_1 === null, 'clearing AC that was sent clears the Jira field');
+  // a field Headway never had is not cleared on upgrade
+  var fsZ = fmState(); fsZ.items[0].stories[0].jiraKey = 'HW-3'; fsZ.items[0].stories[0].size = '';
+  var uZ = JR.plan(fsZ, JR.cfgOf(fsZ, {}), fmInfo()).updates.filter(function (u) { return u.key === 'HW-3'; })[0];
+  ok(uZ && !('customfield_3' in uZ.fields), 'an empty Headway value never clears a Jira value it did not send');
+  // fingerprint follows the map
+  var fpA = JR.fingerprint(fs0), fsM = fmState({ fieldMap: { ac: 'desc' } });
+  ok(JR.fingerprint(fsM) !== fpA, 'changing the field map changes the fingerprint');
+  var fsC = fmState(); fsC.items[0].custom.cRisk = 'Low';
+  ok(JR.fingerprint(fsC) !== fpA, 'a custom column value is part of the fingerprint');
+  // refused at write: the text goes back into the description at once, and the refusal is remembered
+  var fsW = fmState();
+  var pW = JR.plan(fsW, JR.cfgOf(fsW, {}), fmInfo());
+  var cw = { calls: [], next: 1 };
+  cw.get = function () { return Promise.resolve({ transitions: [] }); };
+  cw.put = function () { return Promise.resolve(null); };
+  cw.post = function (p, b) {
+    cw.calls.push([p, b]);
+    if (p !== '/rest/api/3/issue/bulk') return Promise.resolve({});
+    var errs = [], iss = [];
+    b.issueUpdates.forEach(function (u, i) {
+      if (u.fields.customfield_1) errs.push({ failedElementNumber: i, elementErrors: { errors: { customfield_1: 'Field \'customfield_1\' cannot be set. It is not on the appropriate screen, or unknown.' } } });
+      else iss.push({ key: 'HW-' + (cw.next++) });
+    });
+    return Promise.resolve({ issues: iss, errors: errs });
+  };
+  return JR.apply(pW, cw, null).then(function (rw) {
+    var storyPost = cw.calls.filter(function (c) { return c[0] === '/rest/api/3/issue/bulk' && c[1].issueUpdates[0].fields.summary === 'Story'; });
+    var last = storyPost[storyPost.length - 1][1].issueUpdates[0].fields;
+    ok(!last.customfield_1 && /Given a user/.test(JR.adfToText(last.description)), 'Jira refuses the AC field: the retry puts AC back in the description');
+    eq(rw.refused, { customfield_1: ['Task'] }, 'the refusal is reported with its issue type');
+    var stW = RM.clone(fsW);
+    JR.applyToState(stW, pW, rw, null);
+    eq(stW.meta.jira.fieldRefused, { customfield_1: ['Task'] }, 'and remembered in the document');
+    var key = rw.storyKeys.st1;
+    var pW2 = JR.plan(stW, JR.cfgOf(stW, {}), fmInfo());
+    ok(!pW2.updates.some(function (u) { return u.key === key && u.changed; }), 'the next sync keeps AC in the description: nothing to resend');
+    ok(pW2.notes.some(function (n) { return /Jira refused/.test(n) && /Acceptance criteria/.test(n); }), '…and says Jira refused it');
+  }).then(function () {
+    // discovery reads the field list and, when a field matches, the create screens
+    var fsD2 = fmState(), seenD = [];
+    var dc = { get: function (p) {
+      seenD.push(p);
+      if (/^\/rest\/api\/3\/project\//.test(p)) return Promise.resolve({ issueTypes: [{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' }] });
+      if (p === '/rest/api/3/field') return Promise.resolve([{ id: 'customfield_1', name: 'Acceptance Criteria', custom: true, schema: { type: 'string', custom: 'x:textarea' } }]);
+      var m = /issue\/createmeta\/HW\/issuetypes\/(\d+)\?startAt=(\d+)/.exec(p);
+      if (m && m[1] === '11') return Promise.resolve(m[2] === '0' ? { fields: [{ fieldId: 'summary' }], total: 2, startAt: 0, maxResults: 1 } : { fields: [{ fieldId: 'customfield_1' }], total: 2, startAt: 1, maxResults: 1 });
+      if (m) return Promise.reject(new Error('no'));
+      return Promise.resolve({});
+    } };
+    return JR.discover(dc, fsD2, JR.cfgOf(fsD2, {}), null).then(function (inf) {
+      eq(inf.fields.map(function (f) { return f.id; }), ['customfield_1'], 'discovery keeps the fillable field catalog');
+      ok(inf.screens['11'] && inf.screens['11'].customfield_1 && inf.screens['11'].summary, 'createmeta is read page by page per issue type');
+      ok(inf.screens['10'] === undefined, 'a createmeta that fails leaves that type unknown');
+      ok(!seenD.some(function (p) { return /createmeta\/HW\/issuetypes\/1\?/.test(p); }), 'Epic-level types with no mappable values are not read');
+      var dc2 = { get: function (p) { seenD.push(p); if (p === '/rest/api/3/field') return Promise.resolve([]); return dc.get(p); } };
+      seenD = [];
+      return JR.discover(dc2, fsD2, JR.cfgOf(fsD2, {}), null).then(function () {
+        ok(!seenD.some(function (p) { return /createmeta/.test(p); }), 'no matching field: no createmeta calls');
+      });
     });
   });
 }).then(function () {
