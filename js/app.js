@@ -10512,15 +10512,18 @@
       { sep: true },
     ].concat(window.__TAURI__ && window.HeadwayDesktop && window.HeadwayDesktop.zoomStep ? [
       // whole-window zoom (desktop; a browser has its own)
-      { icon: 'zoom-in', label: 'Zoom In', kbd: '⌘+', fn: function () { window.HeadwayDesktop.zoomStep(1); } },
-      { icon: 'zoom-out', label: 'Zoom Out', kbd: '⌘−', fn: function () { window.HeadwayDesktop.zoomStep(-1); } },
+      { icon: 'zoom-in', label: 'Zoom In', kbd: '⌘+', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(1); } },
+      { icon: 'zoom-out', label: 'Zoom Out', kbd: '⌘−', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(-1); } },
       { icon: 'scan', label: 'Actual Size (' + Math.round(window.HeadwayDesktop.zoomLevel() * 100) + '%)', kbd: '⌘0',
-        fn: function () { window.HeadwayDesktop.zoomStep(0); } },
+        fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(0); } },
       { sep: true }
     ] : []).concat([
-      // ⌥⌘+ / ⌥⌘− work on Planning; ⌘scroll over the timeline zooms too
-      { icon: 'zoom-in', label: 'Zoom timeline in', kbd: '⌥⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1.2); } },
-      { icon: 'zoom-out', label: 'Zoom timeline out', kbd: '⌥⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1 / 1.2); } },
+      // the zoom items also back native macOS accelerators, which fire even
+      // with a dialog up: each guards itself like the key handler does.
+      // ⌥⌘+ / ⌥⌘− work on Planning; ⌘scroll over the timeline zooms too; the
+      // items act where the zoom cluster shows (Planning, Budgeting)
+      { icon: 'zoom-in', label: 'Zoom timeline in', kbd: '⌥⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1.2); } },
+      { icon: 'zoom-out', label: 'Zoom timeline out', kbd: '⌥⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1 / 1.2); } },
       { icon: 'crosshair', label: 'Scroll to today', fn: goToday },
       { sep: true },
     ].concat(themeMenuItems())

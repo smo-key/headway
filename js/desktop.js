@@ -1227,32 +1227,42 @@
       return Math.abs(s - v) < Math.abs(best - v) ? s : best;
     }, 1);
   }
-  HD.zoomLevel = function () {
+  // the level the webview is at (or is being set to): kept in memory so two
+  // quick presses step from each other, not from a not-yet-saved level
+  var zoomCur = 1;
+  function savedZoom() {
     var raw = null;
     try { raw = localStorage.getItem(HD.ZOOM_KEY); } catch (e) { /* storage optional */ }
     return raw == null ? 1 : snapZoom(raw);
-  };
+  }
+  HD.zoomLevel = function () { return zoomCur; };
   HD.setZoom = function (level) {
     level = snapZoom(level);
+    var prev = zoomCur;
+    zoomCur = level;
     return Promise.resolve().then(function () {
       return window.__TAURI__.webview.getCurrentWebview().setZoom(level); // a missing API rejects, never throws
     }).then(function () {
       try { localStorage.setItem(HD.ZOOM_KEY, String(level)); } catch (e) { /* storage optional */ }
       if (HD.syncMenu) HD.syncMenu(); // the native View menu shows the level
       return level;
+    }, function (err) {
+      if (zoomCur === level) zoomCur = prev; // the webview stayed where it was
+      throw err;
     });
   };
   // dir: 1 in, -1 out, 0 back to 100%; clamps at both ends
   HD.zoomStep = function (dir) {
-    var cur = HD.zoomLevel(), i = HD.ZOOM_STEPS.indexOf(cur);
+    var i = HD.ZOOM_STEPS.indexOf(zoomCur);
     var next = dir === 0 ? 1 : HD.ZOOM_STEPS[Math.max(0, Math.min(HD.ZOOM_STEPS.length - 1, i + (dir > 0 ? 1 : -1)))];
     return HD.setZoom(next).catch(function (err) {
       if (app()) app().toast('Could not zoom: ' + ((err && err.message) || err), 'err');
-      return cur;
+      return zoomCur;
     });
   };
-  if (HD.zoomLevel() !== 1) {
-    HD.setZoom(HD.zoomLevel()).catch(function () { /* stays at 100% */ });
+  // the webview starts at 100%; a failed apply leaves it (and zoomCur) there
+  if (savedZoom() !== 1) {
+    HD.setZoom(savedZoom()).catch(function (err) { console.error('Could not apply the saved zoom', err); });
   }
 
   // back to the window: the project folder may have been renamed or moved

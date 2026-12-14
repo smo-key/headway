@@ -6912,6 +6912,22 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   if (as2) click(as2);
   ok(JSON.stringify(calls) === '[1,0]', 'the menu items step the app zoom');
   doc.querySelector('#popover').hidden = true;
+  // macOS turns these items into native accelerators that call fn directly,
+  // past the key handler: each fn guards itself
+  const viewFn = (re) => (window.HeadwayApp.menuItems('view').find((m) => m && re.test(m.label || '')) || {}).fn;
+  click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
+  ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
+  calls.length = 0; w = wp();
+  [/^Zoom In$/, /^Zoom Out$/, /^Actual Size/, /^Zoom timeline in$/, /^Zoom timeline out$/].forEach((re) => { const f = viewFn(re); if (f) f(); else calls.push('missing ' + re); });
+  ok(calls.length === 0 && wp() === w, 'with a dialog open the zoom menu items do nothing (no zoomStep, week width unchanged)');
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  window.HeadwayApp.ai.setView('scoping');
+  w = wp(); viewFn(/^Zoom timeline in$/)();
+  ok(wp() === w, 'Zoom timeline in does nothing on Scoping');
+  window.HeadwayApp.ai.setView('planning');
+  w = wp(); viewFn(/^Zoom timeline in$/)();
+  ok(wp() > w, 'and works on Planning');
+  viewFn(/^Zoom timeline out$/)();
   delete window.__TAURI__;
   if (hadDesktop) window.HeadwayDesktop = hadDesktop; else delete window.HeadwayDesktop;
 }).then(() => {
