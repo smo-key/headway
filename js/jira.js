@@ -823,6 +823,16 @@
         var rt = retypeOf(info, state, it, 'feature', remote[it.jiraKey], { kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature, parentKey: null },
           prev && prev.type);
         if (rt) { plan.retypes.push(rt); featRetype = rt; }
+        if (rt && featEpic) {
+          // Jira may refuse an Epic that still has a parent or a sprint
+          var rk = remote[it.jiraKey] || {};
+          var hasParent = !!rk.parent || !!(prev && prev.f && prev.f.parent);
+          var hasSprint = !!(prev && prev.sprint != null) || (rk.sprints || []).some(function (x) { return lc(x.state) !== 'closed'; });
+          if (hasParent || hasSprint) {
+            plan.notes.push(it.jiraKey + ' will become an Epic; it still has ' + (hasParent && hasSprint ? 'a parent and a sprint' : hasParent ? 'a parent' : 'a sprint') +
+              ' in Jira — if the type change fails, clear ' + (hasParent && hasSprint ? 'them' : 'it') + ' in Jira and sync again.');
+          }
+        }
         var cu = typeCaughtUp(info, state, it, 'feature', remote[it.jiraKey], prev && prev.type);
         if (cu || moves === 'record') plan.catchUps.push(it.jiraKey);
         // an epic created in this run becomes its parent during apply
@@ -1594,7 +1604,11 @@
       .then(function (n) {
         result.created += n;
         plan.stories.forEach(function (s) { if (s.key) result.storyKeys[s.id] = s.key; });
-        var retypes = plan.retypes || [], i = 0;
+        // stories leaving Sub-task go first: team-managed Jira keeps no
+        // sub-tasks under an Epic, so the feature's move to Epic waits for them
+        var all = plan.retypes || [];
+        function outOfSubtask(r) { return r.kind === 'story' && r.fromSubtask && !r.toSubtask; }
+        var retypes = all.filter(outOfSubtask).concat(all.filter(function (r) { return !outOfSubtask(r); })), i = 0;
         return retypes.reduce(function (p, r) {
           return p.then(function () {
             i += 1;
@@ -1632,6 +1646,7 @@
           // otherwise the rest is sent and the record keeps neither, so the
           // next sync tries again
           if (u.waitFor && !u.waitFor.every(function (k) { return retypedOk.some(function (r) { return r.key === k; }); })) {
+            if (u.fields.parent) u.parentHeld = true;
             delete u.fields.parent;
             var keep = u.labelOps.remove.filter(function (l) { return /^feature-/.test(l); });
             u.labelOps.remove = u.labelOps.remove.filter(function (l) { return keep.indexOf(l) === -1; });
@@ -1657,6 +1672,7 @@
                 return put(u, true);
               }
               if (u.fields.parent && parentRefused(eo) && !retry) {
+                u.parentHeld = true;
                 delete u.fields.parent;
                 return put(u, true);
               }
@@ -1857,6 +1873,10 @@
         Object.keys(u.caughtF || {}).forEach(function (k) { if (u.caughtF[k]) rec.f[k] = u.caughtF[k]; });
         // fields whose hash did not move are in the old record already
         Object.keys(took.fields).forEach(function (k) { rec.f[k] = JR.hash(JSON.stringify(took.fields[k])); });
+        // a parent held back (its feature's move to Epic failed) or refused
+        // by Jira: an older parent hash (from sub-task days) must not stand
+        // in for it, so the next sync sends it
+        if (u.parentHeld) delete rec.f.parent;
         result.sent[u.key] = rec;
       });
     }

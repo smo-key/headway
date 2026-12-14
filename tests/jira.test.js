@@ -2061,6 +2061,69 @@ JR.apply(plan, client, null).then(function (result) {
     });
   });
 }).then(function () {
+  console.log('— Epic parent: failed feature retype, move order, preview note');
+  function rsState() {
+    return RM.normalizeState({ meta: { title: 'E', timelineStart: '2026-07-27', numWeeks: 20, weeksPerSprint: 2, sprintAnchor: '2026-07-27', sprintAnchorNum: 1,
+      itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Epic' }, { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Story' }],
+      hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story'] }] },
+      jira: { project: 'HW', pushStories: true, pushEpics: false, sprints: false,
+        sent: { 'HW-5': { owner: 'feature:f', f: {}, labels: ['ws-data'], type: 'Story', sprint: 3 },
+          'HW-6': { owner: 'story:x', f: { parent: JR.hash(JSON.stringify({ key: 'HW-5' })) }, labels: ['feature-feat', 'ws-data'], type: 'Sub-task', sprint: null } } } },
+      phases: [{ id: 'p1', name: 'P' }],
+      items: [{ id: 'f', num: 1, phaseId: 'p1', feature: 'Feat', workstream: 'Data', jiraKey: 'HW-5', type: 'feature', stories: [{ id: 'x', num: 2, title: 'Child', type: 'story', jiraKey: 'HW-6' }] }] });
+  }
+  var rsTypes = JR.resolveTypes([{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story', hierarchyLevel: 0 }, { id: '12', name: 'Sub-task', subtask: true, hierarchyLevel: -1 }], rsState());
+  function rsInfo(r) { return { remote: r, types: rsTypes, startField: null, accounts: {}, notes: [] }; }
+  function rsClient(failFeature) {
+    var c = { calls: [] };
+    c.get = function (p) {
+      c.calls.push(['GET', p]);
+      if (/bulk\/queue\//.test(p)) return Promise.resolve({ status: p.split('/').pop() === 'HW-5' && failFeature ? 'FAILED' : 'COMPLETE' });
+      return Promise.resolve({ transitions: [] });
+    };
+    c.post = function (p, b) {
+      c.calls.push(['POST', p, b]);
+      if (/bulk\/issues\/move/.test(p)) { var k = Object.keys(b.targetToSourcesMapping)[0]; return Promise.resolve({ taskId: b.targetToSourcesMapping[k].issueIdsOrKeys[0] }); }
+      return Promise.resolve({});
+    };
+    c.put = function (p, b) { c.calls.push(['PUT', p, b]); if (b.fields && b.fields.issuetype) return Promise.reject(new Error('no')); return Promise.resolve(null); };
+    return c;
+  }
+  var rs = rsState(), rcfg = JR.cfgOf(rs, {});
+  var rr1 = { 'HW-5': { summary: 'Feat', type: 'Story', typeId: '10', parent: 'HW-1' }, 'HW-6': { summary: 'Child', type: 'Sub-task', typeId: '12', subtask: true, parent: 'HW-5' } };
+  var rp1 = JR.plan(rs, rcfg, rsInfo(rr1));
+  ok(rp1.notes.some(function (n) { return /HW-5 will become an Epic; it still has a parent and a sprint in Jira — if the type change fails, clear them in Jira and sync again/.test(n); }),
+    'the preview warns that the feature becoming an Epic still has a parent and a sprint');
+  var rc1 = rsClient(true);
+  return JR.apply(rp1, rc1, null).then(function (res1) {
+    var moves = rc1.calls.filter(function (c) { return c[0] === 'POST' && /bulk\/issues\/move/.test(c[1]); }).map(function (c) { return Object.keys(c[2].targetToSourcesMapping)[0]; });
+    var firstType = rc1.calls.filter(function (c) { return (c[0] === 'PUT' && c[2].fields && c[2].fields.issuetype) || (c[0] === 'POST' && /bulk\/issues\/move/.test(c[1])); })[0];
+    ok(firstType && firstType[0] === 'POST' && JSON.stringify(firstType[2]).indexOf('HW-6') !== -1, 'the story leaves Sub-task before the feature becomes an Epic');
+    eq(moves[0], 'HW,10', '…its move is the first type change');
+    ok(!(res1.sent['HW-6'] && res1.sent['HW-6'].f.parent), 'a parent held back (feature retype failed) is not left in the record');
+    var s2 = RM.clone(rs); JR.applyToState(s2, rp1, res1, null);
+    var rr3 = { 'HW-5': { summary: 'Feat', type: 'Epic', typeId: '1', parent: null }, 'HW-6': { summary: 'Child', type: 'Story', typeId: '10', parent: null } };
+    var rp3 = JR.plan(s2, rcfg, rsInfo(rr3));
+    var u6 = rp3.updates.filter(function (u) { return u.key === 'HW-6'; })[0];
+    eq(u6 && u6.fields.parent, { key: 'HW-5' }, 'once the feature is an Epic, the next sync sends the story’s parent');
+    // Jira refusing the parent: record drops it too
+    var rs4 = rsState();
+    // the feature is an Epic already; the story is still a Sub-task whose record holds the sub-task-era parent hash
+    var rr4 = { 'HW-5': { summary: 'Feat', type: 'Epic', typeId: '1', parent: null }, 'HW-6': { summary: 'Child', type: 'Sub-task', typeId: '12', subtask: true, parent: 'HW-5' } };
+    rs4.meta.jira.sent['HW-5'].type = 'Epic'; rs4.meta.jira.sent['HW-5'].sprint = null;
+    var rp4 = JR.plan(rs4, rcfg, rsInfo(rr4));
+    var rc4 = rsClient(false);
+    rc4.put = function (p, b) {
+      rc4.calls.push(['PUT', p, b]);
+      if (b.fields && b.fields.parent) { var e = new Error('bad parent'); e.data = { errors: { parent: 'Please select valid parent issue' } }; return Promise.reject(e); }
+      return Promise.resolve(null);
+    };
+    return JR.apply(rp4, rc4, null).then(function (res4) {
+      ok(rc4.calls.some(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-6' && c[2].fields.parent; }), 'after the move the parent is sent');
+      ok(res4.sent['HW-6'] && !res4.sent['HW-6'].f.parent, 'a parent Jira refused is not recorded as sent');
+    });
+  });
+}).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }, function (e) { console.error(e); process.exit(1); });
