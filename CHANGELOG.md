@@ -7,6 +7,18 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
+## 1.1.2 — 2026-10-07
+
+### Fixed
+
+- **GitHub Copilot on macOS and Linux**: the assistant no longer fails with “env: node: No such file or directory” when Headway is opened from the Dock or Finder. It now runs Copilot's native binary directly.
+
+## 1.1.1 — 2026-10-06
+
+### New
+
+- **GitHub Copilot as an AI provider** (desktop): Setup → Personal → AI assistant → GitHub Copilot runs the Copilot CLI on your machine, billed to your Copilot plan — `npm install -g @github/copilot`, `copilot login` once, pick `auto` or a model id. Copilot's own shell and file tools are switched off; it edits the roadmap only through Headway's tools, every edit undoable and in Version history as “you · AI”.
+
 ## 1.1.0 — 2026-09-28
 
 ### New
