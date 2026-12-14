@@ -229,6 +229,17 @@ eq(JR.syncedHash(shState, fCfg), fFp, 'markSynced records the filtered fingerpri
 eq(shState.meta.jira.syncedHash, 'doc-hash', 'a filtered sync leaves meta.jira.syncedHash alone');
 eq(JR.loadWsFilter('local'), ['Web', 'Data'], 'markSynced keeps the saved filter');
 eq(JR.syncedHash(shState, JR.cfgOf(shState, {})), 'doc-hash', 'an unfiltered syncedHash reads the document');
+// a filter cleared or changed while a filtered sync ran is not brought back
+JR.saveWsFilter('local', null);
+JR.markSynced(fCfg, 'late-fp', shState);
+eq(JR.loadWsFilter('local'), null, 'markSynced does not bring back a filter cleared mid-sync');
+JR.saveWsFilter('local', ['Web']);
+JR.markSynced(fCfg, 'late-fp', shState);
+eq(JSON.parse(lsData[JR.WS_KEY]).local, { ws: ['Web'], synced: null }, '…nor records against a filter changed mid-sync');
+JR.saveWsFilter('local', ['Data', 'Web', 'Gone']);
+JR.markSynced(fCfg, 'same-fp', shState);
+eq(JSON.parse(lsData[JR.WS_KEY]).local, { ws: ['Data', 'Web', 'Gone'], synced: 'same-fp' }, 'the same filter (order and stale names aside) records');
+JR.saveWsFilter('local', ['Web', 'Data']);
 JR.saveWsFilter('local', null);
 eq(JR.cfgFor(wsState).workstreams, null, 'clearing the filter syncs all again');
 
@@ -761,7 +772,28 @@ JR.apply(plan, client, null).then(function (result) {
           var c5 = rtClient({ rejectTypePut: true, queue: { status: 'FAILED' } });
           return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c5, null).then(function (res5) {
             ok(res5.errors.some(function (e) { return /could not change type Task → Story: .*FAILED/.test(e); }), 'a FAILED task is an error line');
-            JR.MOVE_POLL_MS = 1000;
+            ok(res5.errors.some(function (e) { return /could not change type Task → Story: cannot change type; the bulk move also failed: .*FAILED/.test(e); }),
+              'edit refused and bulk move failed: the error line carries both reasons');
+            // a story retyped out of sub-task nesting loses its parent in the
+            // move: it is tied back to its feature with a Relates link
+            var flatTypes = RM.clone(rtState);
+            RM.itemTypes(flatTypes).forEach(function (t) { if (t.key === 'story') t.jira = 'Task'; });
+            var ftInfo = rtInfo({ summary: 'Beta', done: false, type: 'Story', typeId: '10', subtask: false });
+            ftInfo.types = JR.resolveTypes([{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' },
+              { id: '12', name: 'Sub-task', subtask: true }], flatTypes);
+            var ftPlan = JR.plan(flatTypes, JR.cfgOf(flatTypes, {}), ftInfo);
+            eq(ftPlan.retypes.map(function (r) { return [r.key, r.fromSubtask, r.toSubtask]; }), [['HW-11', true, false]], 'setup: the story leaves sub-task nesting');
+            var c6 = rtClient({});
+            return JR.apply(ftPlan, c6, null).then(function (res6) {
+              eq(res6.retyped, 1, 'setup: the move went through');
+              var rel = c6.calls.filter(function (c) { return c[1] === '/rest/api/3/issueLink' && c[2].type.name === 'Relates'; });
+              eq(rel.map(function (c) { return [c[2].outwardIssue.key, c[2].inwardIssue.key]; }), [['HW-10', 'HW-11']], 'a story retyped out of sub-task nesting is linked to its feature');
+              eq(res6.storyLinked, 1, '…and counted');
+              var c7 = rtClient({ queue: { status: 'FAILED' } });
+              return JR.apply(JR.plan(flatTypes, JR.cfgOf(flatTypes, {}), ftInfo), c7, null).then(function () {
+                ok(!c7.calls.some(function (c) { return c[1] === '/rest/api/3/issueLink'; }), 'a failed move links nothing');
+              });
+            }).then(function () { JR.MOVE_POLL_MS = 1000; });
           });
         });
       });
@@ -1059,17 +1091,26 @@ JR.apply(plan, client, null).then(function (result) {
       ok(u12 && u12.fields.summary === 'Zed' && u12.fields.description, 'a key relinked to another item is sent in full');
       eq(u12 && u12.labelOps, { add: ['ws-web', 'phase-p', 'size-s'], remove: [] }, '…and never removes the other item’s labels');
     }).then(function () {
-      // auto-sync: a due retype with no field change is not "nothing to do"
+      // auto-sync never changes issue types (spec §3): a retype alone is
+      // nothing to do for an automatic run; a manual sync applies it
       var s9 = RM.clone(s1);
       s9.meta.jira.lastSync = '2026-12-01T00:00:00Z';
       s9.meta.jira.syncedHash = JR.fingerprint(s9);
       RM.itemTypes(s9).forEach(function (t) { if (t.key === 'feature') t.jira = 'Bug'; });
-      var doc = s9, puts = [];
+      var doc = s9, puts = [], writes = [], searches = 0;
       globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return RM.clone(doc); },
-        commit: function (label, fn) { var s = RM.clone(doc); fn(s); doc = s; } }, toast: function () {} };
+        commit: function (label, fn) { var s = RM.clone(doc); fn(s); doc = s; },
+        commitQuiet: function (label, fn) { var s = RM.clone(doc); fn(s); doc = s; return true; } }, toast: function () {} };
       JR.fetchImpl = function (url, opts) {
         var path = url.replace('https://x.atlassian.net', '');
         function reply(status, body) { return Promise.resolve({ ok: status < 300, status: status, text: function () { return Promise.resolve(body == null ? '' : JSON.stringify(body)); } }); }
+        if (opts.method !== 'GET' && !/search\/jql$/.test(path)) writes.push(path);
+        if (/search\/jql$/.test(path)) {
+          searches += 1;
+          return reply(200, { issues: JSON.parse(opts.body).jql.match(/HW-\d+/g).map(function (k) {
+            return { key: k, fields: { status: { name: 'In Review', statusCategory: { key: 'indeterminate' } } } };
+          }) });
+        }
         if (/^\/rest\/api\/3\/project\//.test(path)) return reply(200, { issueTypes: lsProj });
         if (path === '/rest/api/3/field') return reply(200, [{ id: 'customfield_10015', name: 'Start date', schema: { type: 'date' } }]);
         if (/\/rest\/agile\/1.0\/board\?/.test(path)) return reply(200, { values: [] });
@@ -1079,10 +1120,45 @@ JR.apply(plan, client, null).then(function (result) {
         return reply(200, {});
       };
       ok(!!JR.autoDue(doc), 'setup: the mapping change makes auto-sync due');
+      JR.pendingRetypes = {};
       return JR.autoTick().then(function (ran) {
         ok(ran === true, 'the tick ran');
-        eq(puts, [['/rest/api/3/issue/HW-10', { fields: { issuetype: { id: '13' } } }]], 'auto-sync retypes even with no field to update');
+        eq(puts, [], 'auto-sync applies no type change');
+        eq(writes, [], '…and sends nothing else: a retype alone is nothing to do');
+        eq(doc.meta.jira.sent['HW-10'].type, 'Story', 'the recorded type is unchanged');
+        eq(JR.autoDue(doc), null, 'the tick does not come back for it');
+        eq([JR.status(doc).kind, JR.status(doc).label], ['dirty', 'Issue type changes waiting — sync to apply'], 'the status says type changes wait for a sync');
+        // a field change alongside: that is sent, the type still waits
+        RM.itemById(doc, 'b').feature = 'Beta 9';
+        return JR.autoTick();
+      }).then(function () {
+        ok(puts.length === 1 && !puts[0][1].fields.issuetype && puts[0][1].fields.summary === 'Beta 9', 'an automatic run sends the field change without the type');
+        eq(doc.meta.jira.sent['HW-10'].type, 'Story', '…and still records the old type');
+        eq(JR.status(doc).label, 'Issue type changes waiting — sync to apply', '…and the type change still waits');
+        // a manual sync applies it — with auto-sync off, statuses are still
+        // read once after it committed
+        puts = [];
+        searches = 0;
+        doc.meta.jira.auto = false;
+        var mcfg = JR.cfgFor(doc);
+        return JR.discover(JR.client(JR.credsFor(doc)), doc, mcfg).then(function (info) {
+          return JR.runSync(JR.plan(doc, mcfg, info), JR.client(JR.credsFor(doc)), info, { cfg: mcfg });
+        });
+      }).then(function () {
+        eq(puts, [['/rest/api/3/issue/HW-10', { fields: { issuetype: { id: '13' } } }]], 'a manual sync applies the type change');
         eq(doc.meta.jira.sent['HW-10'].type, 'Bug', 'the retype is recorded');
+        ok(JR.status(doc).kind === 'clean', 'nothing waits afterwards');
+        eq(searches, 1, 'a manual sync reads the statuses once after it committed');
+        eq(doc.meta.jira.status && doc.meta.jira.status['HW-10'], { n: 'In Review', c: 'indeterminate' }, '…so the pill is current');
+        eq(doc.meta.jira.lastCounts.retyped, 1, 'lastCounts keeps the retype count');
+        ok(/1 issue type changed/.test(JR.status(doc).last), 'the "Last sync" summary names it: ' + JR.status(doc).last);
+        var rb = {};
+        JR.renderStatus(rb, doc);
+        ok(!/ only\)/.test(rb.title), 'unfiltered: the tooltip names no workstreams');
+        JR.saveWsFilter('local', ['Data']);
+        JR.renderStatus(rb, doc);
+        ok(/^[^·]+ \(Data only\) · /.test(rb.title), 'filtered: the tooltip names the workstreams: ' + rb.title);
+        JR.saveWsFilter('local', null);
         JR.fetchImpl = null;
         delete globalThis.HeadwayApp;
       });

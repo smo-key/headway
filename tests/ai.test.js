@@ -39,11 +39,12 @@ function freshState() {
 // a stand-in for window.HeadwayApp: commit mutates the held state and
 // records the label the way app.js would
 function fakeApp(state) {
-  var A = { labels: [], prefs: {}, view: 'planning', selected: null };
+  var A = { labels: [], quiet: [], prefs: {}, view: 'planning', selected: null };
   A.ai = {
     state: function () { return RM.clone(state); },
     hasDoc: function () { return true; },
     commit: function (label, mutate) { A.labels.push(label); mutate(state); },
+    commitQuiet: function (label, mutate) { A.quiet.push(label); mutate(state); return true; },
     validation: function () { return RM.validate(state); },
     userName: function () { return 'Tester'; },
     ui: function () { return { view: A.view, selectedNum: A.selected, desktop: false, userName: 'Tester', theme: 'system' }; },
@@ -345,6 +346,7 @@ console.log('— jira sync tool');
   JR.fetchImpl = function (url, opts) {
     calls.push((opts.method || 'GET') + ' ' + url.replace('https://x.atlassian.net', ''));
     function reply(obj) { return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(obj)); } }); }
+    if (/search\/jql$/.test(url)) return reply({ issues: JSON.parse(opts.body).jql.match(/HW-\d+/g).map(function (k) { return { key: k, fields: { status: { name: 'In Review', statusCategory: { key: 'indeterminate' } } } }; }) });
     if (/issue\/HW-1\?/.test(url)) return reply({ fields: { summary: 'Alpha', status: { name: 'Done', statusCategory: { key: 'done' } } } });
     if (/issue\/bulk/.test(url)) {
       var n = JSON.parse(opts.body).issueUpdates.length;
@@ -358,6 +360,8 @@ console.log('— jira sync tool');
     ok(prev.dryRun && prev.counts.create === 2 && prev.counts.update === 1, 'dry run previews creates (epic + feature) and the update');
     ok(prev.readBack.length === 1 && /done/.test(prev.readBack[0]), 'dry run lists the Done flag to read back');
     eq(JSON.stringify(st), s0, 'dry run changes nothing');
+    eq(prev.workstreams, 'all', 'the preview names the workstream scope');
+    ok(!calls.some(function (c) { return /search\/jql/.test(c); }), 'a preview reads no statuses afterwards');
     return AI.runTool('sync_jira', {}, A);
   }).then(function (res) {
     ok(res.ok && res.created === 2 && res.updated === 1 && res.readBack === 1, 'apply creates, updates and reads back');
@@ -367,6 +371,12 @@ console.log('— jira sync tool');
     ok(st.meta.jira.lastSync && st.meta.jira.syncedHash, 'sync stamp recorded');
     ok(A.labels[A.labels.length - 1] === 'jira sync', 'committed through the app bridge');
     ok(calls.some(function (c) { return /PUT \/rest\/api\/3\/issue\/HW-1/.test(c); }), 'linked issue updated in Jira');
+    eq(res.workstreams, 'all', 'the result names the workstream scope');
+    eq(calls.filter(function (c) { return /search\/jql/.test(c); }).length, 1, 'statuses are read once after the sync committed');
+    var stat = (st.jiraStatus && st.jiraStatus.status) || (st.meta.jira.status) || {};
+    eq(stat['HW-10'], { n: 'In Review', c: 'indeterminate' }, '…and the fresh statuses land (the new key too)');
+    eq(A.quiet, ['jira status'], '…through the quiet commit');
+    eq(st.meta.jira.lastCounts && st.meta.jira.lastCounts.created, 2, 'an AI sync records lastCounts too');
     JR.fetchImpl = null;
     settingsTests();
   }, function (err) { failed++; console.error('  ✗ jira sync threw: ' + err.message); JR.fetchImpl = null; settingsTests(); });

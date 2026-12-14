@@ -805,7 +805,7 @@
     return look.then(function (info) {
       var plan = JR.plan(state, cfg, info);
       var preview = {
-        project: cfg.project, dryRun: dryRun, counts: plan.counts,
+        project: cfg.project, workstreams: cfg.workstreams || 'all', dryRun: dryRun, counts: plan.counts,
         create: { epics: plan.epics.map(function (e) { return e.name; }), features: plan.features.map(function (f) { return '#' + f.num + ' ' + f.title; }), stories: plan.stories.map(function (st) { return st.title; }) },
         update: plan.updates.filter(function (u) { return u.changed; }).map(function (u) { return u.key + ' ' + u.title; }),
         retype: plan.retypes.map(function (r) { return r.key + ' ' + r.title + ': ' + r.from + ' → ' + r.to; }),
@@ -824,13 +824,16 @@
           s.meta.jira = s.meta.jira || {};
           s.meta.jira.lastSync = new Date().toISOString();
           s.meta.jira.lastErrors = result.errors.length;
+          if (JR.lastCountsOf) s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
           JR.recordSynced(s, cfg);
         });
+        if (JR.pendingRetypes) delete JR.pendingRetypes[cfg.docKey];
         var keys = {};
         plan.features.forEach(function (f) { if (f.key) keys['#' + f.num] = f.key; });
-        return { ok: true, project: cfg.project, created: result.created, updated: result.updated, retyped: result.retyped || 0, linked: result.linked,
+        var after = JR.refreshAfterSync ? JR.refreshAfterSync(client, state.meta.title, A) : Promise.resolve();
+        return after.then(function () { return { ok: true, project: cfg.project, workstreams: cfg.workstreams || 'all', created: result.created, updated: result.updated, retyped: result.retyped || 0, linked: result.linked,
           sprintsCreated: result.sprintsCreated || 0, placedInSprints: result.sprintAssigned || 0,
-          readBack: plan.pulls.length, newKeys: keys, errors: result.errors };
+          readBack: plan.pulls.length, newKeys: keys, errors: result.errors }; });
       });
     });
   }

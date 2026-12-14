@@ -129,6 +129,14 @@ their original type forever.
 - The workstream filter applies: only in-scope issues are retyped.
 - Type changes run before field updates, so the update uses fields valid for
   the new type.
+- **Auto-sync never changes issue types** (final-review ruling). A bulk move lets
+  Jira infer status defaults, so an unattended run could reset statuses. The
+  automatic run plans type changes but does not apply them, and they alone do not
+  count as something to do. Its record keeps the type last sent, so the change
+  stays planned. The status button then reads "Issue type changes waiting — sync
+  to apply". A manual sync (the dialog, or the AI tool after its preview) applies them.
+- A story retyped out of sub-task nesting loses its parent in the move, so it is
+  tied back to its feature with a Relates link, as a new non-sub-task story is.
 
 ## 4. Addendum (2026-12-14): rich formatting in Jira fields
 

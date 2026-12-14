@@ -701,6 +701,25 @@
     };
     return plan;
   };
+  // Auto-sync never changes issue types (a bulk move lets Jira infer status
+  // defaults, which could reset statuses unattended): take the planned
+  // retypes out of an automatic run. An update that stays records the type
+  // last sent, so a manual sync still plans the change. Returns how many
+  // were held back.
+  JR.deferRetypes = function (plan) {
+    var held = plan.retypes || [];
+    if (!held.length) return 0;
+    var keys = {};
+    held.forEach(function (r) { keys[r.key] = true; });
+    plan.updates.forEach(function (u) {
+      if (keys[u.key] && u.record) u.record.type = (u.prev && u.prev.type) || null;
+    });
+    plan.retypes = [];
+    if (plan.counts) plan.counts.retype = 0;
+    return held.length;
+  };
+  // { docKey: n } type changes an automatic run held back (this session)
+  JR.pendingRetypes = {};
   // the keys a plan wants to look at in Jira (milestones and items outside
   // the chosen workstreams excluded)
   JR.keysOf = function (state, cfg) {
@@ -1140,6 +1159,9 @@
     var dropped = {};
     // what went through, per key, for the last-sent records
     var sentOk = {}, retypeFailed = {}, placed = {};
+    // retypes that went through, for the Relates link a story moved out of
+    // sub-task nesting needs (step 4b)
+    var retypedOk = [];
     return Promise.resolve()
       // 1. epics
       .then(function () { return bulkCreate(client, plan.epics, 'epics', result, progress, dropped); })
@@ -1186,10 +1208,16 @@
               move = r.toSubtask && !parentKey ? Promise.reject(new Error('no parent issue to move it under'))
                 : bulkMove(client, r, parentKey);
             } else {
+              // the plain edit refused: try the bulk move, and if that fails
+              // too, report both reasons
               move = client.put('/rest/api/3/issue/' + encodeURIComponent(r.key), { fields: { issuetype: { id: r.toId } } })
-                .then(null, function () { return bulkMove(client, r, parentKey); });
+                .then(null, function (e1) {
+                  return bulkMove(client, r, parentKey).then(null, function (e2) {
+                    throw new Error(errText(e1) + '; the bulk move also failed: ' + errText(e2));
+                  });
+                });
             }
-            return move.then(function () { result.retyped += 1; }, function (err) {
+            return move.then(function () { result.retyped += 1; retypedOk.push(r); }, function (err) {
               retypeFailed[r.key] = true;
               result.errors.push(r.key + ' ' + r.title + ': could not change type ' + r.from + ' → ' + r.to + ': ' + errText(err));
             });
@@ -1260,7 +1288,8 @@
         }, Promise.resolve());
       })
       // 4b. stories that sit beside their feature (no sub-task nesting) are
-      //     tied to it with a Relates link
+      //     tied to it with a Relates link — new ones, and sub-tasks a
+      //     retype just moved out from under their feature
       .then(function () {
         var keyOf = {};
         linkedKeys(keyOf, false);
@@ -1269,6 +1298,10 @@
         plan.stories.forEach(function (st) {
           if (!st.key) return;
           if (st.nest === false || st.unnested) todo.push({ story: st.key, feature: keyOf['feature:' + st.itemId], title: st.title });
+        });
+        retypedOk.forEach(function (r) {
+          if (r.kind !== 'story' || !r.fromSubtask || r.toSubtask) return;
+          todo.push({ story: r.key, feature: keyOf['feature:' + r.itemId] || r.parentKey, title: r.title });
         });
         todo = todo.filter(function (t) { return !!t.feature; });
         var i = 0;
@@ -1475,6 +1508,11 @@
     var str = parts.join('\n');
     return JR.hash(str) + ':' + str.length;
   };
+  // what meta.jira.lastCounts keeps of a finished sync (the "Last sync…" line)
+  JR.lastCountsOf = function (plan, result) {
+    return { created: result.created, updated: result.updated, retyped: result.retyped || 0, linked: result.linked,
+      sprints: result.sprintAssigned, done: result.transitioned, pulled: plan.pulls.length };
+  };
   JR.job = null;        // the running background sync: { progress, title }
   JR.lastResult = null; // { plan, result, at } of the last finished sync (this session)
   // { kind: 'off' | 'busy' | 'never' | 'dirty' | 'clean' | 'error', label, linked, total, lastSync, last }
@@ -1489,6 +1527,7 @@
       var bits = [];
       if (lc2.created) bits.push(lc2.created + ' created');
       if (lc2.updated) bits.push(lc2.updated + ' updated');
+      if (lc2.retyped) bits.push(lc2.retyped + ' issue type' + (lc2.retyped === 1 ? '' : 's') + ' changed');
       if (lc2.linked) bits.push(lc2.linked + ' linked');
       if (lc2.sprints) bits.push(lc2.sprints + ' placed in sprints');
       if (lc2.done) bits.push(lc2.done + ' marked done in Jira');
@@ -1501,7 +1540,11 @@
     out.auto = j.auto !== false;
     if (j.lastErrors) { out.kind = 'error'; out.label = 'Last sync had ' + j.lastErrors + ' problem' + (j.lastErrors === 1 ? '' : 's'); return out; }
     var sh = JR.syncedHash(state, cfg);
-    if (sh && JR.fingerprint(state, cfg.workstreams) === sh) { out.kind = 'clean'; out.label = 'In sync with ' + j.project; return out; }
+    if (sh && JR.fingerprint(state, cfg.workstreams) === sh) {
+      // auto-sync held type changes back: only a manual sync applies them
+      if (JR.pendingRetypes[cfg.docKey]) { out.kind = 'dirty'; out.label = 'Issue type changes waiting — sync to apply'; return out; }
+      out.kind = 'clean'; out.label = 'In sync with ' + j.project; return out;
+    }
     out.kind = 'dirty'; out.label = 'Changes since the last sync';
     return out;
   };
@@ -1579,17 +1622,24 @@
     return (e && e.synced) || null;
   };
   // a filtered sync records its fingerprint here; an unfiltered one is
-  // recorded by the caller in meta.jira.syncedHash
-  JR.markSynced = function (cfg, fp) {
+  // recorded by the caller in meta.jira.syncedHash. Only while the saved
+  // filter is still the one the sync ran with: a filter changed or cleared
+  // mid-sync is left as the person set it. state (optional) normalises the
+  // saved list the way cfgFor does.
+  JR.markSynced = function (cfg, fp, state) {
     if (!cfg || !cfg.workstreams) return;
     var all = wsStore(), key = cfg.docKey || curDocKey();
-    all[key] = { ws: (all[key] && all[key].ws) || cfg.workstreams, synced: fp };
+    var e = all[key];
+    var saved = e && Array.isArray(e.ws) ? (state ? JR.normWsFilter(state, e.ws) : e.ws) : null;
+    function same(a, b) { return !!a && !!b && JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort()); }
+    if (!same(saved, cfg.workstreams)) return;
+    all[key] = { ws: e.ws, synced: fp };
     wsStoreSave(all);
   };
   // record a finished sync of cfg's scope; call inside a commit with its state
   function recordSynced(s, cfg) {
     var fp = JR.fingerprint(s, cfg.workstreams);
-    if (cfg.workstreams) JR.markSynced(cfg, fp);
+    if (cfg.workstreams) JR.markSynced(cfg, fp, s);
     else { s.meta.jira = s.meta.jira || {}; s.meta.jira.syncedHash = fp; }
   }
   JR.recordSynced = recordSynced;
@@ -1611,7 +1661,9 @@
     if (!btn) return;
     var st = JR.status(state);
     btn.className = st.kind;
-    btn.title = st.label + (st.lastSync && st.kind !== 'busy' ? ' · synced ' + ago(st.lastSync) + (st.last ? ': ' + st.last : '') : '') +
+    // a filtered sync names its workstreams: "… (Platform, Data only)"
+    btn.title = st.label + (st.ws && st.kind !== 'off' ? ' (' + st.ws.join(', ') + ' only)' : '') +
+      (st.lastSync && st.kind !== 'busy' ? ' · synced ' + ago(st.lastSync) + (st.last ? ': ' + st.last : '') : '') +
       (st.auto && st.kind !== 'busy' && st.kind !== 'off' ? ' · auto-sync every 5 min' : '');
   };
   // re-read the button from the live document (progress ticks, job end)
@@ -1632,6 +1684,9 @@
     var cfg = opts.cfg || JR.cfgFor(A.ai.state());
     if (JR.job && !opts.resume) { A.toast('A Jira sync is already running'); return Promise.resolve(null); }
     var title = A.ai.state().meta.title;
+    // an automatic run leaves issue types alone; a manual one applies them
+    if (opts.quiet) JR.deferRetypes(plan);
+    else delete JR.pendingRetypes[cfg.docKey || curDocKey()];
     JR.job = { progress: 'Starting…', title: title, startedAt: Date.now(), auto: !!opts.quiet };
     JR.refreshStatus();
     return JR.apply(plan, client, function (msg) { JR.job.progress = msg; JR.refreshStatus(); }).then(function (result) {
@@ -1654,8 +1709,7 @@
         s.meta.jira = s.meta.jira || {};
         s.meta.jira.lastSync = new Date().toISOString();
         s.meta.jira.lastErrors = result.errors.length;
-        s.meta.jira.lastCounts = { created: result.created, updated: result.updated, linked: result.linked,
-          sprints: result.sprintAssigned, done: result.transitioned, pulled: plan.pulls.length };
+        s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
         recordSynced(s, cfg);
       });
       if (!opts.quiet || result.errors.length) {
@@ -1669,7 +1723,7 @@
           result.errors.length ? 'warn' : '');
       }
       JR.refreshStatus();
-      return result;
+      return JR.refreshAfterSync(client, title).then(function () { return result; });
     }, function (err) {
       JR.job = null;
       if (opts.quiet) JR.autoFailedHash = opts.fingerprint || null;
@@ -1724,11 +1778,15 @@
     JR.refreshStatus();
     return JR.discover(client, state, cfg, function (msg) { if (JR.job) { JR.job.progress = msg; JR.refreshStatus(); } }).then(function (info) {
       var plan = JR.plan(state, cfg, info);
+      // type changes wait for a manual sync, and alone are nothing to do here
+      var held = JR.deferRetypes(plan);
+      if (held) JR.pendingRetypes[cfg.docKey] = held;
+      else delete JR.pendingRetypes[cfg.docKey];
       var c = plan.counts;
-      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done && !c.retype) {
+      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done) {
         // nothing Jira needs — remember this shape so the tick stays quiet
         JR.job = null;
-        if (cfg.workstreams) JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams));
+        if (cfg.workstreams) JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams), state);
         else A.ai.commit('jira sync', function (s) { recordSynced(s, cfg); });
         storeStatuses(remoteStatuses(info.remote), state.meta.title);
         JR.refreshStatus();
@@ -1746,8 +1804,8 @@
   };
   // statuses land in the open document without an undo step, and only when
   // something changed; true when they did
-  function storeStatuses(fresh, title) {
-    var A = app();
+  function storeStatuses(fresh, title, A) {
+    A = A || app();
     if (!A.ai.hasDoc()) return false;
     var cur = A.ai.state();
     if (cur.meta.title !== title) return false;
@@ -1756,6 +1814,22 @@
     A.ai.commitQuiet('jira status', function (s) { JR.writeStatuses(s, fresh); });
     return true;
   }
+  // after a sync committed: discovery read the statuses before anything was
+  // applied, so read the linked keys once more (auto-sync on or off). A
+  // failure is one console line; the old values stay.
+  // A: the app bridge (defaults to window.HeadwayApp)
+  JR.refreshAfterSync = function (client, title, A) {
+    A = A || app();
+    if (!A || !A.ai || !A.ai.hasDoc()) return Promise.resolve(false);
+    var state = A.ai.state();
+    if (state.meta.title !== title || !JR.linkedKeys(state).length) return Promise.resolve(false);
+    return JR.refreshStatuses(client, state).then(function (fresh) {
+      return storeStatuses(fresh, title, A);
+    }, function (err) {
+      if (root.console) console.warn('Jira status refresh failed: ' + errText(err));
+      return false;
+    });
+  };
   // the tick's status-only refresh: auto-sync on, Jira set up, no sync
   // running. A failure is one console line; the old values stay.
   JR.autoStatus = function () {
