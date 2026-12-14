@@ -36,6 +36,8 @@ function boot(tauri, extra, opts) {
   const realSetTimeout = window.setTimeout.bind(window);
   window.setTimeout = function (fn, ms) { return realSetTimeout(fn, Math.min(+ms || 0, 8)); };
   window.__TAURI__ = { core: {}, fs: tauri.fs, dialog: tauri.dialog, window: tauri.window };
+  if (opts && opts.webview) window.__TAURI__.webview = opts.webview;
+  if (opts && opts.zoom != null) window.localStorage.setItem('headway-zoom-v1', opts.zoom);
   const calls = [];
   const rec = (name) => function () { calls.push({ name, args: Array.prototype.slice.call(arguments) }); return Promise.resolve(); };
   window.HeadwayApp = {
@@ -1079,6 +1081,58 @@ async function main() {
   ok(b9.errors.length === 0, 'no window errors');
   const b9b = boot(makeFakeTauri());
   ok(b9b.errors.length === 0 && b9b.HD, 'an app without resumeBundle still loads (optional contract)');
+
+  section('window zoom: snapped, clamped, saved, applied at startup');
+  {
+    const zooms = [];
+    const webview = { getCurrentWebview: () => ({ setZoom: (v) => { zooms.push(v); return Promise.resolve(); } }) };
+    const bz = boot(makeFakeTauri(), null, { webview });
+    const Z = bz.HD;
+    eq(Z.ZOOM_STEPS, [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2], 'ZOOM_STEPS');
+    eq(Z.ZOOM_KEY, 'headway-zoom-v1', 'ZOOM_KEY');
+    eq(Z.zoomLevel(), 1, 'no saved level → 1');
+    eq(zooms, [], 'at 100% nothing is applied at startup');
+    eq(await Z.setZoom(1.3), 1.25, 'setZoom snaps to the nearest step');
+    eq(zooms, [1.25], 'and applies the snapped level to the webview');
+    eq(bz.window.localStorage.getItem('headway-zoom-v1'), '1.25', 'and saves it');
+    eq(Z.zoomLevel(), 1.25, 'zoomLevel reads it back');
+    eq(await Z.zoomStep(1), 1.5, 'zoomStep(1) goes up one step');
+    eq(await Z.zoomStep(-1), 1.25, 'zoomStep(-1) goes down one step');
+    eq(await Z.zoomStep(0), 1, 'zoomStep(0) resets to 100%');
+    await Z.setZoom(2);
+    eq(await Z.zoomStep(1), 2, 'clamps at 200%');
+    await Z.setZoom(0.8);
+    eq(await Z.zoomStep(-1), 0.8, 'clamps at 80%');
+    // two quick presses: the second steps from the first, not from the saved level
+    zooms.length = 0;
+    const both = await Promise.all([Z.zoomStep(1), Z.zoomStep(1)]);
+    eq(both, [0.9, 1], 'two quick presses step twice (0.8 → 0.9 → 1)');
+    eq(zooms, [0.9, 1], 'and both reach the webview');
+    eq(Z.zoomLevel(), 1, 'the level follows the last press');
+    ok(bz.errors.length === 0, 'no window errors');
+
+    const started = [];
+    const wv2 = { getCurrentWebview: () => ({ setZoom: (v) => { started.push(v); return Promise.resolve(); } }) };
+    const bs = boot(makeFakeTauri(), null, { webview: wv2, zoom: '1.5' });
+    await tick();
+    eq(started, [1.5], 'a saved 150% is applied at startup');
+    eq(bs.HD.zoomLevel(), 1.5, 'and is the current level');
+    ok(bs.errors.length === 0, 'no window errors');
+
+    const bj = boot(makeFakeTauri(), null, { webview: wv2, zoom: 'junk' });
+    eq(bj.HD.zoomLevel(), 1, 'an unreadable saved level is 100%');
+
+    // the startup apply fails: the webview is at 100%, so the level says so too
+    const logged = [];
+    const wvBad = { getCurrentWebview: () => ({ setZoom: () => Promise.reject(new Error('denied')) }) };
+    const bf = boot(makeFakeTauri(), null, { webview: wvBad, zoom: '1.5' });
+    bf.window.console.error = function () { logged.push(Array.prototype.slice.call(arguments).join(' ')); };
+    await tick();
+    eq(bf.HD.zoomLevel(), 1, 'a failed startup apply leaves the level at 100%');
+    eq(bf.window.localStorage.getItem('headway-zoom-v1'), '1.5', 'and keeps the saved level for next launch');
+    ok(logged.length === 1 && /denied/.test(logged[0]), 'and logs the failure');
+    ok(bf.errors.length === 0, 'no window errors');
+  }
 
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

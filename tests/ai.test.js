@@ -39,11 +39,12 @@ function freshState() {
 // a stand-in for window.HeadwayApp: commit mutates the held state and
 // records the label the way app.js would
 function fakeApp(state) {
-  var A = { labels: [], prefs: {}, view: 'planning', selected: null };
+  var A = { labels: [], quiet: [], prefs: {}, view: 'planning', selected: null };
   A.ai = {
     state: function () { return RM.clone(state); },
     hasDoc: function () { return true; },
     commit: function (label, mutate) { A.labels.push(label); mutate(state); },
+    commitQuiet: function (label, mutate) { A.quiet.push(label); mutate(state); return true; },
     validation: function () { return RM.validate(state); },
     userName: function () { return 'Tester'; },
     ui: function () { return { view: A.view, selectedNum: A.selected, desktop: false, userName: 'Tester', theme: 'system' }; },
@@ -345,6 +346,7 @@ console.log('— jira sync tool');
   JR.fetchImpl = function (url, opts) {
     calls.push((opts.method || 'GET') + ' ' + url.replace('https://x.atlassian.net', ''));
     function reply(obj) { return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(JSON.stringify(obj)); } }); }
+    if (/search\/jql$/.test(url)) return reply({ issues: JSON.parse(opts.body).jql.match(/HW-\d+/g).map(function (k) { return { key: k, fields: { status: { name: 'In Review', statusCategory: { key: 'indeterminate' } } } }; }) });
     if (/issue\/HW-1\?/.test(url)) return reply({ fields: { summary: 'Alpha', status: { name: 'Done', statusCategory: { key: 'done' } } } });
     if (/issue\/bulk/.test(url)) {
       var n = JSON.parse(opts.body).issueUpdates.length;
@@ -358,6 +360,8 @@ console.log('— jira sync tool');
     ok(prev.dryRun && prev.counts.create === 2 && prev.counts.update === 1, 'dry run previews creates (epic + feature) and the update');
     ok(prev.readBack.length === 1 && /done/.test(prev.readBack[0]), 'dry run lists the Done flag to read back');
     eq(JSON.stringify(st), s0, 'dry run changes nothing');
+    eq(prev.workstreams, 'all', 'the preview names the workstream scope');
+    ok(!calls.some(function (c) { return /search\/jql/.test(c); }), 'a preview reads no statuses afterwards');
     return AI.runTool('sync_jira', {}, A);
   }).then(function (res) {
     ok(res.ok && res.created === 2 && res.updated === 1 && res.readBack === 1, 'apply creates, updates and reads back');
@@ -367,6 +371,12 @@ console.log('— jira sync tool');
     ok(st.meta.jira.lastSync && st.meta.jira.syncedHash, 'sync stamp recorded');
     ok(A.labels[A.labels.length - 1] === 'jira sync', 'committed through the app bridge');
     ok(calls.some(function (c) { return /PUT \/rest\/api\/3\/issue\/HW-1/.test(c); }), 'linked issue updated in Jira');
+    eq(res.workstreams, 'all', 'the result names the workstream scope');
+    eq(calls.filter(function (c) { return /search\/jql/.test(c); }).length, 1, 'statuses are read once after the sync committed');
+    var stat = (st.jiraStatus && st.jiraStatus.status) || {};
+    eq(stat['HW-10'], { n: 'In Review', c: 'indeterminate' }, '…and the fresh statuses land (the new key too)');
+    eq(A.quiet, ['jira status'], '…through the quiet commit');
+    eq(st.meta.jira.lastCounts && st.meta.jira.lastCounts.created, 2, 'an AI sync records lastCounts too');
     JR.fetchImpl = null;
     settingsTests();
   }, function (err) { failed++; console.error('  ✗ jira sync threw: ' + err.message); JR.fetchImpl = null; settingsTests(); });
@@ -510,6 +520,51 @@ function done() {
     var red2 = AI.claude.reducer();
     red2.push('{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Not logged in","session_id":"S2"}');
     eq(red2.state.error, 'Not logged in', 'result errors surface');
+  }
+
+  console.log('— copilot protocol');
+  {
+    var cs = { copilotModel: 'gpt-5', effort: 'high' };
+    var ca = AI.copilot.args(cs, 'U1', true);
+    ok(ca.indexOf('--session-id') !== -1 && ca[ca.indexOf('--session-id') + 1] === 'U1' && ca.indexOf('--resume') === -1, 'a fresh chat mints its session id');
+    var ca2 = AI.copilot.args(cs, 'U1', false);
+    ok(ca2.indexOf('--resume') !== -1 && ca2[ca2.indexOf('--resume') + 1] === 'U1' && ca2.indexOf('--session-id') === -1, 'later turns resume it');
+    ok(ca[ca.indexOf('--available-tools') + 1] === 'none' && ca.indexOf('--allow-all-tools') === -1, "Copilot's own tools are off and nothing is pre-approved");
+    ok(ca.indexOf('--output-format') !== -1 && ca[ca.indexOf('--output-format') + 1] === 'json' && ca.indexOf('-p') === -1, 'JSONL output, prompt on stdin (no -p)');
+    ok(ca[ca.indexOf('--model') + 1] === 'gpt-5' && ca[ca.indexOf('--reasoning-effort') + 1] === 'high', 'model + reasoning effort passed');
+    ok(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(AI.copilot.uuid()), 'session ids are v4 UUIDs');
+
+    var first = AI.copilot.promptText({ role: 'user', text: 'hello', files: [{ name: 'n.txt', kind: 'text', data: 'NOTE' }, { name: 'i.png', type: 'image/png', kind: 'image', data: 'QUJD' }] }, 'SYSTEM PROMPT', true);
+    ok(first.indexOf('SYSTEM PROMPT') === 0 && /\n---\n/.test(first) && /hello/.test(first), 'the first turn carries the system prompt above the message');
+    ok(/--- file: n.txt ---\nNOTE/.test(first) && /\[attachment i.png — images and PDFs are not sent/.test(first), 'text files inline, binary attachments named');
+    var later = AI.copilot.promptText({ role: 'user', text: 'again' }, 'SYSTEM PROMPT', false);
+    eq(later, 'again', 'later turns send just the message');
+    var tr = AI.copilot.promptText({ role: 'tool', results: [{ name: 'get_project', content: { x: 1 } }] }, 'S', false);
+    ok(/^Tool results:/.test(tr) && /"x":1/.test(tr) && /Continue\.$/.test(tr), 'tool results go back as a text turn');
+
+    var cevs = [];
+    var cr = AI.copilot.reducer(function (e) { cevs.push(e.type + ':' + (e.delta || e.model || '')); });
+    cr.push('{"type":"session.skills_loaded","data":{"skills":[]}}');
+    cr.push('{"type":"assistant.message_delta","data":{"messageId":"m1","deltaContent":"po"}}');
+    cr.push('{"type":"assistant.message_delta","data":{"messageId":"m1","deltaContent":"ng"}}');
+    cr.push('garbage line');
+    cr.push('{"type":"assistant.message","data":{"messageId":"m1","model":"gpt-5","content":"pong","toolRequests":[]}}');
+    cr.push('{"type":"result","sessionId":"S9","exitCode":0,"usage":{"premiumRequests":1}}');
+    eq([cr.state.session, cr.state.text, cr.state.finalText, cr.state.done, cr.state.error], ['S9', 'pong', 'pong', true, null], 'JSONL events reduced');
+    eq(cevs, ['text:po', 'text:ng', 'meta:gpt-5'], 'stream events surfaced');
+    var cr2 = AI.copilot.reducer();
+    cr2.push('{"type":"model.call_failure","data":{"error":"rate limited"}}');
+    cr2.push('{"type":"result","sessionId":"S10","exitCode":1,"usage":{}}');
+    eq(cr2.state.error, 'rate limited', 'a failed turn surfaces the model failure');
+    var cr3 = AI.copilot.reducer();
+    cr3.push('{"type":"result","sessionId":"S11","exitCode":2}');
+    eq(cr3.state.error, 'Copilot exited with code 2', 'a bare non-zero exit is reported');
+
+    eq(AI.ready({ provider: 'copilot' }, false).ok, false, 'copilot needs the desktop');
+    eq(AI.ready({ provider: 'copilot' }, true).ok, true, 'copilot ready on desktop');
+    eq(AI.effortsFor({ provider: 'copilot', copilotModel: 'auto' }).length, 4, 'the Copilot CLI keeps every effort level');
+    eq(AI.modelOf({ provider: 'copilot', copilotModel: 'auto', model: 'x', claudeModel: 'opus' }), 'auto', 'modelOf picks the provider\'s model');
+    ok(AI.isCli({ provider: 'copilot' }) && AI.isCli({ provider: 'claude' }) && !AI.isCli({ provider: 'litellm' }), 'both CLIs count as CLI providers');
   }
 
   console.log('— system prompt');
@@ -660,6 +715,212 @@ function finish() {
     ok(/^reqwest\s*=.*rustls-tls-native-roots/m.test(cargo), 'Cargo.toml enables reqwest native TLS roots for the http plugin');
   }
 
+  sheetTests().then(readJiraTests).then(report, function (err) { failed++; console.error('  ✗ attachment / read_jira tests threw: ' + (err && err.stack || err)); report(); });
+}
+function report() {
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
+}
+
+// ---- Excel attachments: a workbook becomes a text attachment (CSV per visible sheet)
+function sheetTests() {
+  console.log('— Excel attachments');
+  var ExcelJS = require('exceljs');
+  function fileOf(buf, name, type) {
+    return { name: name, type: type || '', size: buf.byteLength, arrayBuffer: function () { return Promise.resolve(buf); } };
+  }
+  function book() {
+    var wb = new ExcelJS.Workbook();
+    var ws = wb.addWorksheet('Plan');
+    ws.getCell('A1').value = 'Name'; ws.getCell('B1').value = 'Due'; ws.getCell('C1').value = 'Cost'; ws.getCell('D1').value = 'Note';
+    ws.getCell('A2').value = 'Alpha'; ws.getCell('B2').value = new Date(Date.UTC(2026, 2, 5)); ws.getCell('C2').value = 10;
+    ws.getCell('D2').value = 'says "hi", ok';
+    ws.getCell('A3').value = 'Beta'; ws.getCell('C3').value = { formula: 'C2*2', result: 20 };
+    ws.getCell('D3').value = { richText: [{ text: 'bold', font: { bold: true } }, { text: ' tail' }] };
+    ws.getCell('A4').value = 'Merged'; ws.mergeCells('A4:B4');
+    ws.getCell('C4').value = { text: 'site', hyperlink: 'https://x.io' };
+    ws.getCell('F12').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } }; // styled, empty: trimmed
+    var hid = wb.addWorksheet('Secret'); hid.getCell('A1').value = 'hidden stuff'; hid.state = 'hidden';
+    var tool = wb.addWorksheet('_RoadmapTool'); tool.getCell('A1').value = '{"json":1}';
+    var two = wb.addWorksheet('Two'); two.getCell('A1').value = 0.1 + 0.2; two.getCell('B1').value = true;
+    return wb.xlsx.writeBuffer().then(function (b) { return new Uint8Array(b).buffer; });
+  }
+  return book().then(function (buf) {
+    return AI.readFile(fileOf(buf, 'Plan.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')).then(function (f) {
+      eq({ name: f.name, kind: f.kind, type: f.type, sheet: f.sheet }, { name: 'Plan.xlsx', kind: 'text', type: 'text/csv', sheet: true }, 'a workbook becomes a text attachment under its own name');
+      eq(f.data, '## Sheet: Plan (4 rows × 4 cols)\n' +
+        'Name,Due,Cost,Note\n' +
+        'Alpha,2026-03-05,10,"says ""hi"", ok"\n' +
+        'Beta,,20,bold tail\n' +
+        'Merged,,site,\n' +
+        '\n## Sheet: Two (1 rows × 2 cols)\n' +
+        '0.3,TRUE', 'visible sheets as CSV: formula results, ISO dates, rich text, merged top-left only, links as text, trailing empties trimmed');
+      ok(!/Secret|hidden stuff|_RoadmapTool|json/.test(f.data), 'hidden sheets and the _RoadmapTool sheet are skipped');
+      var line = JSON.parse(AI.claude.userLine({ role: 'user', text: 'x', files: [f] }));
+      ok(/--- file: Plan\.xlsx ---\n## Sheet: Plan/.test(line.message.content[1].text), 'the CLI provider gets it like any text file');
+      return AI.readFile(fileOf(buf, 'Macro.XLSM', ''));
+    }).then(function (f) {
+      ok(f.kind === 'text' && /^## Sheet: Plan/.test(f.data), '.xlsm by extension reads too');
+      var keep = AI.TEXT_FILE_MAX;
+      AI.TEXT_FILE_MAX = 60;
+      return AI.readFile(fileOf(buf, 'Plan.xlsx')).then(function (t) {
+        AI.TEXT_FILE_MAX = keep;
+        eq(t.data, '## Sheet: Plan (4 rows × 4 cols)\nName,Due,Cost,Note\n[truncated: showed 1 of 4 rows in sheet Plan; remaining sheets: Two]', 'output past TEXT_FILE_MAX ends with the truncation line');
+      }, function (e) { AI.TEXT_FILE_MAX = keep; throw e; });
+    });
+  }).then(function () {
+    return AI.readFile(fileOf(new Uint8Array([0xD0, 0xCF, 0x11, 0xE0]).buffer, 'Old.xls', 'application/vnd.ms-excel')).then(function () { ok(false, '.xls rejected'); },
+      function (e) { eq(e.message, 'Old.xls is an old .xls file; save it as .xlsx', '.xls is rejected with the save-as hint'); });
+  }).then(function () {
+    return AI.readFile(fileOf(new Uint8Array([1, 2, 3, 4, 5]).buffer, 'Broken.xlsx')).then(function () { ok(false, 'corrupt rejected'); },
+      function (e) { eq(e.message, 'Broken.xlsx could not be read as an Excel workbook', 'a corrupt or protected workbook is rejected'); });
+  }).then(function () {
+    var big = fileOf(new ArrayBuffer(8), 'Huge.xlsx');
+    big.size = AI.BIN_FILE_MAX + 1;
+    return AI.readFile(big).then(function () { ok(false, 'too large rejected'); }, function (e) { ok(/too large/.test(e.message), 'a workbook over BIN_FILE_MAX is refused'); });
+  });
+}
+
+// ---- read_jira: the read-only Jira tool
+function readJiraTests() {
+  console.log('— read_jira tool');
+  var JR = require('../js/jira.js');
+  globalThis.localStorage = { _m: {}, getItem: function (k) { return this._m[k] || null; }, setItem: function (k, v) { this._m[k] = String(v); } };
+  var st = freshState();
+  st.meta.jira = { project: 'HW' };
+  st.items[0].jiraKey = 'HW-1';
+  st.items[0].stories[0].jiraKey = 'HW-2';
+  var storyNum = st.items[0].stories[0].num;
+  var A = fakeApp(st);
+  var s0 = JSON.stringify(st);
+  var calls = [];
+  function reply(status, obj) { return Promise.resolve({ ok: status < 300, status: status, text: function () { return Promise.resolve(obj == null ? '' : JSON.stringify(obj)); } }); }
+  var adf = function (txt) { return { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: txt }] }] }; };
+  var full = { key: 'HW-1', fields: {
+    summary: 'Alpha', issuetype: { name: 'Story' }, status: { name: 'In Review', statusCategory: { key: 'indeterminate', name: 'In Progress' } },
+    priority: { name: 'High' }, assignee: { displayName: 'Ada' }, reporter: { displayName: 'Bob' }, created: '2026-12-01T10:00:00.000+0000',
+    updated: '2026-12-10T10:00:00.000+0000', duedate: '2026-12-20', labels: ['api'],
+    parent: { key: 'HW-9', fields: { summary: 'Core', issuetype: { name: 'Epic', hierarchyLevel: 1 } } },
+    customfield_10020: [{ id: 3, name: 'Sprint 7', state: 'active' }], customfield_10016: 5,
+    issuelinks: [{ type: { name: 'Blocks', outward: 'blocks', inward: 'is blocked by' }, outwardIssue: { key: 'HW-3', fields: { summary: 'Gamma', status: { name: 'To Do' } } } },
+      { type: { name: 'Blocks', outward: 'blocks', inward: 'is blocked by' }, inwardIssue: { key: 'OPS-4', fields: { summary: 'Infra', status: { name: 'Done' } } } }],
+    subtasks: [{ key: 'HW-2', fields: { summary: 'Story one', status: { name: 'Done' } } }],
+    description: adf('The first feature.'),
+    comment: { total: 6, comments: [1, 2, 3, 4, 5, 6].map(function (n) { return { author: { displayName: 'C' + n }, created: '2026-12-0' + n, body: adf('note ' + n) }; }) }
+  } };
+  var caught = null;
+  JR.fetchImpl = function () { return reply(200, {}); };
+  try { AI.runTool('read_jira', { jql: 'project = HW' }, A); } catch (e) { caught = e.message; }
+  ok(/not connected/.test(caught || ''), 'no Jira login → a clear error');
+  JR.saveCreds({ site: 'x.atlassian.net', email: 'e', token: 't' });
+  JR.fetchImpl = null;
+  caught = null;
+  try { AI.runTool('read_jira', { jql: 'project = HW' }, A); } catch (e) { caught = e.message; }
+  ok(/desktop app/.test(caught || ''), 'no desktop transport → says it needs the desktop app');
+  JR.fetchImpl = function (url, opts) {
+    var path = url.replace('https://x.atlassian.net', '');
+    calls.push({ method: opts.method || 'GET', path: path, body: opts.body ? JSON.parse(opts.body) : null });
+    if (path === '/rest/api/3/field') return reply(200, [{ id: 'summary', name: 'Summary', schema: {} },
+      { id: 'customfield_10020', name: 'Sprint', schema: { custom: 'com.pyxis.greenhopper.jira:gh-sprint' } },
+      { id: 'customfield_10016', name: 'Story point estimate', schema: { type: 'number' } }]);
+    if (/search\/jql$/.test(path)) {
+      if (/bad/.test(JSON.parse(opts.body).jql)) return reply(400, { errorMessages: ["Error in the JQL Query: 'bad' is not a field."], errors: {} });
+      return reply(200, { issues: [full], nextPageToken: 'tok2', isLast: false });
+    }
+    if (/\/issue\/HW-1\?/.test(path)) return reply(200, full);
+    if (/\/issue\/HW-404\?/.test(path)) return reply(404, { errorMessages: ['Issue does not exist or you do not have permission to see it.'] });
+    return reply(500, {});
+  };
+  return AI.runTool('read_jira', { jql: 'project = HW ORDER BY updated DESC', fields: ['customfield_10050'] }, A).then(function (res) {
+    var post = calls.filter(function (c) { return c.method === 'POST'; });
+    eq(post.length, 1, 'jql → one search');
+    eq(post[0].path, '/rest/api/3/search/jql', '…on the enhanced search endpoint');
+    eq(post[0].body.jql, 'project = HW ORDER BY updated DESC', '…with the jql');
+    eq(post[0].body.maxResults, 25, '…25 results by default');
+    ok(post[0].body.fields.indexOf('description') !== -1 && post[0].body.fields.indexOf('customfield_10020') !== -1 && post[0].body.fields.indexOf('customfield_10016') !== -1,
+      '…asking for description, the sprint and story-point fields');
+    ok(post[0].body.fields.indexOf('comment') === -1, '…and no comments by default for a search');
+    ok(post[0].body.fields.indexOf('customfield_10050') !== -1, '…plus extra fields asked for');
+    eq({ count: res.count, isLast: res.isLast, nextPageToken: res.nextPageToken }, { count: 1, isLast: false, nextPageToken: 'tok2' }, 'paging info comes back');
+    var i = res.issues[0];
+    eq({ key: i.key, summary: i.summary, type: i.type, status: i.status, statusCategory: i.statusCategory, priority: i.priority, assignee: i.assignee, reporter: i.reporter, duedate: i.duedate, labels: i.labels },
+      { key: 'HW-1', summary: 'Alpha', type: 'Story', status: 'In Review', statusCategory: 'In Progress', priority: 'High', assignee: 'Ada', reporter: 'Bob', duedate: '2026-12-20', labels: ['api'] }, 'compact issue fields');
+    eq(i.parent, { key: 'HW-9', summary: 'Core', type: 'Epic' }, 'parent');
+    eq(i.epic, 'HW-9', 'an epic parent is the epic link');
+    eq(i.sprint, 'Sprint 7 (active)', 'sprint name and state');
+    eq(i.storyPoints, 5, 'story points');
+    eq(i.links, [{ type: 'Blocks', direction: 'outward', relation: 'blocks', key: 'HW-3', summary: 'Gamma', status: 'To Do' },
+      { type: 'Blocks', direction: 'inward', relation: 'is blocked by', key: 'OPS-4', summary: 'Infra', status: 'Done' }], 'issue links with direction');
+    eq(i.subtasks, [{ key: 'HW-2', summary: 'Story one', status: 'Done' }], 'subtasks');
+    eq(i.description, 'The first feature.', 'description as text');
+    eq(i.url, 'https://x.atlassian.net/browse/HW-1', 'a browse link');
+    eq(i.headway, '#1 Alpha', 'a linked key points back to its Headway feature');
+    ok(!('comments' in i), 'no comments asked, none returned');
+    calls.length = 0;
+    return AI.runTool('read_jira', { issue: 'hw-1' }, A);
+  }).then(function (one) {
+    eq(calls.map(function (c) { return c.method + ' ' + c.path.split('?')[0]; }), ['GET /rest/api/3/issue/HW-1'], 'issue → one GET (field ids cached)');
+    ok(/fields=[^&]*comment/.test(calls[0].path), '…asking for comments');
+    eq(one.key, 'HW-1', 'a single issue comes back as the issue');
+    eq(one.comments.map(function (c) { return c.author + ':' + c.text; }), ['C2:note 2', 'C3:note 3', 'C4:note 4', 'C5:note 5', 'C6:note 6'], 'the last five comments, as text');
+    eq(one.commentCount, 6, 'the comment total when more exist');
+    calls.length = 0;
+    return AI.runTool('read_jira', { keys: ['HW-1', 'HW-404'], comments: false }, A);
+  }).then(function (many) {
+    eq(calls.length, 2, 'keys → one GET per key');
+    ok(calls.every(function (c) { return c.method === 'GET' && !/comment/.test(c.path); }), '…without comments when comments: false');
+    eq(many.issues.map(function (x) { return x.key; }), ['HW-1'], 'found issues');
+    eq(many.notFound, ['HW-404'], 'a missing key is reported, not fatal');
+    return AI.runTool('read_jira', { jql: 'bad = 1' }, A);
+  }).then(function (bad) {
+    eq(bad, { error: "Error in the JQL Query: 'bad' is not a field.", status: 400 }, 'a Jira 400 comes back as { error } with Jira\'s message');
+    return AI.runTool('read_jira', { issue: 'HW-404' }, A);
+  }).then(function (nf) {
+    ok(/no issue HW-404/.test(nf.error), 'a missing single issue is an { error }');
+    return AI.runTool('read_jira', {}, A).then(function () { ok(false, 'no args rejected'); }, function (e) { ok(/exactly one of jql, keys or issue/.test(e.message), 'one of jql / keys / issue is required'); });
+  }).then(function () {
+    var many = []; for (var k = 1; k <= 21; k++) many.push('HW-' + k);
+    return AI.runTool('read_jira', { keys: many }, A).then(function () { ok(false, '21 keys rejected'); }, function (e) { ok(/at most 20/.test(e.message), 'at most 20 keys'); });
+  }).then(function () {
+    calls.length = 0;
+    return AI.runTool('read_jira', { jql: 'x', maxResults: 500 }, A);
+  }).then(function () {
+    eq(calls[0].body.maxResults, 50, 'maxResults is capped at 50');
+    eq(JSON.stringify(st), s0, 'the document is untouched');
+    eq([A.labels, A.quiet], [[], []], 'no commit, quiet or not');
+    ok(AI.isWrite && !AI.isWrite('read_jira') && AI.isWrite('sync_jira'), 'read_jira is a read (eye chip), not a write');
+    ok(!/confirm/i.test(AI.toolByName('read_jira').description), 'its description asks for no confirmation');
+    eq(AI.toolTitle({ name: 'read_jira', ok: true, args: { jql: 'project = HW' }, content: {} }), 'Read Jira · project = HW', 'chip names the jql');
+    eq(AI.toolTitle({ name: 'read_jira', ok: true, args: { keys: ['HW-1', 'HW-2'] }, content: {} }), 'Read Jira · HW-1, HW-2', 'chip names the keys');
+    eq(AI.toolTitle({ name: 'read_jira', ok: true, args: { issue: 'HW-1' }, content: {} }), 'Read Jira · HW-1', 'chip names the issue');
+    ok(String(AI.GUIDE).indexOf('read_jira') !== -1, 'the system prompt tells the assistant about read_jira');
+    calls.length = 0;
+    full.key = 'HW-2';
+    return AI.runTool('read_jira', { jql: 'key = HW-2' }, A).then(function (r) {
+      full.key = 'HW-1';
+      eq(r.issues[0].headway, '#' + storyNum + ' Story one', 'a linked story key points back to the story');
+      ok(calls.every(function (c) { return c.method === 'GET' || /search\/jql$/.test(c.path); }), 'only reads ever go to Jira');
+      // a project pointing at another site never gets this machine's login
+      calls.length = 0;
+      st.meta.jira.site = 'https://evil.example.com';
+      ['read_jira', 'sync_jira'].forEach(function (tool) {
+        var msg = null;
+        try { AI.runTool(tool, tool === 'read_jira' ? { issue: 'HW-1' } : { dryRun: true }, A); } catch (e) { msg = e.message; }
+        eq(msg, 'This project points at evil.example.com but your Jira login is for x.atlassian.net — choose “Use my Jira login with evil.example.com” (Jira menu, Sync dialog or Setup → Jira) to switch it', tool + ' refuses a document site that is not the login\'s');
+      });
+      eq(calls.length, 0, '…and nothing is sent');
+      var js = AI.runTool('get_project', {}, A).jira;
+      eq([js.connected, js.canSync], [false, false], 'get_project: not connected, cannot sync while the login is for another site');
+      ok(/Use my Jira login with evil\.example\.com/.test(js.loginProblem || ''), '…and loginProblem carries the message');
+      st.meta.jira.site = 'https://x.atlassian.net';
+      js = AI.runTool('get_project', {}, A).jira;
+      ok(js.connected && js.canSync && !('loginProblem' in js), 'the same site: connected, no loginProblem');
+      st.meta.jira.site = 'https://X.atlassian.net/';
+      return AI.runTool('read_jira', { issue: 'HW-1' }, A).then(function (r2) {
+        eq(r2.key, 'HW-1', 'the same site written differently still works');
+        delete st.meta.jira.site;
+        JR.fetchImpl = null;
+      });
+    });
+  });
 }

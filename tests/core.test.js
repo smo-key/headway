@@ -2643,6 +2643,50 @@ RM.renameCapType(backCapB, 'QA', 'Quality');
 var dCapB = RB.diffEntities(canonCapB, backCapB).changed.map(function (c) { return c.kind + '/' + c.id; }).sort();
 eq(dCapB, ['items/iCapB', 'items/iNoAuto', 'meta/meta', 'team/tCapB'], 'a capacity-type rename flushes the meta shard and exactly the rows that carried it');
 
+section('bundle: Jira statuses merge on their own, never through meta');
+(function () {
+  var JRc = require('../js/jira.js');
+  var sJs = mkState([{ id: 'iJs', num: 1, feature: 'Linked', phaseId: 'p1', jiraKey: 'HW-5' }], {});
+  sJs.meta.jira = { project: 'HW', sent: { 'HW-5': { owner: 'feature:iJs', f: {}, labels: [], type: 'Story', sprint: null } } };
+  sJs = RM.normalizeState(sJs);
+  ok(RB.META_KEYS.indexOf('jiraStatus') !== -1, 'jiraStatus is a meta-shard key of its own');
+  var base = RB.wrapMeta(sJs, null, 'ann-1', T0);
+  // an idle machine's status write
+  var idle = RM.clone(sJs);
+  ok(JRc.writeStatuses(idle, { 'HW-5': { n: 'In Progress', c: 'indeterminate' } }), 'setup: the status write changed something');
+  eq(idle.jiraStatus.status, { 'HW-5': { n: 'In Progress', c: 'indeterminate' } }, 'statuses live in state.jiraStatus');
+  ok(!('status' in idle.meta.jira) && !('statusAt' in idle.meta.jira), '…and never in meta.jira');
+  var envIdle = RB.wrapMeta(idle, base, 'idle-9', T3);
+  eq(envIdle.fieldsAt.meta, base.fieldsAt.meta, 'a status write does not touch the meta field (stamp kept)');
+  eq(RB.canonicalize(envIdle.fields.meta), RB.canonicalize(base.fields.meta), '…nor its value');
+  eq(envIdle.fieldsAt.jiraStatus, T3, 'only jiraStatus is restamped');
+  // two colleagues edited meta and wsColors before the idle write reached them
+  var a = RM.clone(sJs); a.meta.jira.sent['HW-5'].type = 'Bug'; a.meta.vision = 'peer vision';
+  var b = RM.clone(sJs); b.wsColors = { Data: '#123456' };
+  var merged = RB.mergeEntity(RB.mergeEntity(RB.wrapMeta(a, base, 'amy-1', T1), RB.wrapMeta(b, base, 'bob-2', T2)), envIdle);
+  var back = RB.assembleState(merged, {});
+  eq([back.meta.vision, back.meta.jira.sent['HW-5'].type], ['peer vision', 'Bug'], 'a colleague’s meta edit (and its meta.jira.sent) survives a later status write');
+  eq(back.wsColors, { Data: '#123456' }, 'another colleague’s wsColors edit survives too');
+  eq(back.jiraStatus.status['HW-5'], { n: 'In Progress', c: 'indeterminate' }, '…and so does the status write');
+  // the sync fingerprint ignores statuses
+  eq(JRc.fingerprint(idle), JRc.fingerprint(sJs), 'the fingerprint ignores jiraStatus');
+  // an older document's meta.jira.status moves on load
+  var old = RM.clone(sJs);
+  delete old.jiraStatus;
+  old.meta.jira.status = { 'HW-5': { n: 'Done', c: 'done' } };
+  old.meta.jira.statusAt = '2026-12-01T00:00:00.000Z';
+  var mig = RM.normalizeState(old);
+  eq(mig.jiraStatus, { status: { 'HW-5': { n: 'Done', c: 'done' } }, at: '2026-12-01T00:00:00.000Z' }, 'loading moves meta.jira.status/statusAt into jiraStatus');
+  ok(!('status' in mig.meta.jira) && !('statusAt' in mig.meta.jira), '…and drops them from meta.jira');
+  eq(mig.meta.jira.sent, sJs.meta.jira.sent, '…keeping the rest of meta.jira');
+  eq(RM.normalizeState(mig), mig, 'the migration is idempotent');
+  var both = RM.clone(old); both.jiraStatus = { status: { 'HW-5': { n: 'New', c: 'new' } }, at: '2026-12-02T00:00:00.000Z' };
+  eq(RM.normalizeState(both).jiraStatus.status['HW-5'].n, 'New', 'an existing jiraStatus wins over a stale meta.jira.status');
+  ok(!('jiraStatus' in RM.normalizeState(mkState([], {}))), 'a document with no statuses carries no jiraStatus key');
+  var envMig = RB.wrapMeta(mig, null, 'ann-1', T0);
+  eq(RB.assembleState(envMig, {}).jiraStatus, mig.jiraStatus, 'jiraStatus round-trips through the meta shard');
+})();
+
 section('story numbers: settled the same way on every machine');
 // two machines assemble the same shards in a different array order; a story
 // that collides with an older one (uid time) yields, whatever the order

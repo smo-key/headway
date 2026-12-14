@@ -702,6 +702,41 @@
       .then(function (entries) { return (entries || []).map(function (e) { return e.name; }); });
   }
 
+  // process bridge for one CLI (see HeadwayDesktop.claude / .copilot):
+  // path(custom) resolves the binary, spawn(bin, args, onLine) -> handle
+  // { write(line), end() (close stdin: EOF for a prompt-on-stdin CLI), kill(), alive }
+  var cliHandles = {};
+  var cliListening = false;
+  function cliBridge(pathCmd) {
+    var invoke = window.__TAURI__.core.invoke;
+    function ensureListener() {
+      if (cliListening) return;
+      cliListening = true;
+      window.__TAURI__.event.listen('ai-proc', function (ev) {
+        var p = ev.payload || {};
+        var h = cliHandles[p.id];
+        if (!h) return;
+        if (p.kind === 'exit') { delete cliHandles[p.id]; h.alive = false; }
+        try { h.onLine(p.kind, p.line); } catch (e) { /* handler error must not kill the pipe */ }
+      });
+    }
+    return {
+      // resolve the CLI binary (custom path wins); null when not installed
+      path: function (custom) { return invoke(pathCmd, { custom: custom || '' }); },
+      spawn: function (bin, args, onLine) {
+        ensureListener();
+        return invoke('ai_spawn', { bin: bin, args: args }).then(function (id) {
+          var h = { id: id, alive: true, onLine: onLine,
+            write: function (line) { return invoke('ai_write', { id: id, line: line }); },
+            end: function () { return invoke('ai_close_stdin', { id: id }); },
+            kill: function () { h.alive = false; delete cliHandles[id]; return invoke('ai_kill', { id: id }); } };
+          cliHandles[id] = h;
+          return h;
+        });
+      }
+    };
+  }
+
   window.HeadwayDesktop = {
     // ---- shared bundle (folder) backend ----
     // open a project by its <Project>.headway folder (its headway.json or
@@ -1176,42 +1211,66 @@
     },
 
     basename: basename,
-    // Claude Code process bridge for the AI assistant's "Claude subscription"
-    // provider (js/ai.js owns the stream-json protocol). One global event
-    // listener fans stdout/stderr/exit lines out to the live handles by pid.
-    claude: (function () {
-      var invoke = window.__TAURI__.core.invoke;
-      var handles = {};
-      var listening = false;
-      function ensureListener() {
-        if (listening) return;
-        listening = true;
-        window.__TAURI__.event.listen('ai-proc', function (ev) {
-          var p = ev.payload || {};
-          var h = handles[p.id];
-          if (!h) return;
-          if (p.kind === 'exit') { delete handles[p.id]; h.alive = false; }
-          try { h.onLine(p.kind, p.line); } catch (e) { /* handler error must not kill the pipe */ }
-        });
-      }
-      return {
-        // resolve the CLI binary (custom path wins); null when not installed
-        path: function (custom) { return invoke('ai_claude_path', { custom: custom || '' }); },
-        // spawn → handle { write(line), kill(), alive }
-        spawn: function (bin, args, onLine) {
-          ensureListener();
-          return invoke('ai_spawn', { bin: bin, args: args }).then(function (id) {
-            var h = { id: id, alive: true, onLine: onLine,
-              write: function (line) { return invoke('ai_write', { id: id, line: line }); },
-              kill: function () { h.alive = false; delete handles[id]; return invoke('ai_kill', { id: id }); } };
-            handles[id] = h;
-            return h;
-          });
-        }
-      };
-    })(),
+    // CLI process bridges for the AI assistant's "Claude subscription" and
+    // "GitHub Copilot" providers (js/ai.js owns each protocol). One global
+    // event listener fans stdout/stderr/exit lines out to the live handles by
+    // pid; the two bridges differ only in which binary they look for.
+    claude: cliBridge('ai_claude_path'),
+    copilot: cliBridge('ai_copilot_path'),
     appVersion: '' // filled asynchronously below
   };
+
+  // ------------------------------------------------------- window zoom
+  // Whole-app zoom (⌘+ / ⌘− / ⌘0) is the webview's native zoom, so pointer
+  // math and exports are untouched. The level is per machine, not per
+  // document.
+  var HD = window.HeadwayDesktop;
+  HD.ZOOM_STEPS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+  HD.ZOOM_KEY = 'headway-zoom-v1';
+  function snapZoom(v) {
+    v = +v;
+    if (!isFinite(v) || v <= 0) return 1;
+    return HD.ZOOM_STEPS.reduce(function (best, s) {
+      return Math.abs(s - v) < Math.abs(best - v) ? s : best;
+    }, 1);
+  }
+  // the level the webview is at (or is being set to): kept in memory so two
+  // quick presses step from each other, not from a not-yet-saved level
+  var zoomCur = 1;
+  function savedZoom() {
+    var raw = null;
+    try { raw = localStorage.getItem(HD.ZOOM_KEY); } catch (e) { /* storage optional */ }
+    return raw == null ? 1 : snapZoom(raw);
+  }
+  HD.zoomLevel = function () { return zoomCur; };
+  HD.setZoom = function (level) {
+    level = snapZoom(level);
+    var prev = zoomCur;
+    zoomCur = level;
+    return Promise.resolve().then(function () {
+      return window.__TAURI__.webview.getCurrentWebview().setZoom(level); // a missing API rejects, never throws
+    }).then(function () {
+      try { localStorage.setItem(HD.ZOOM_KEY, String(level)); } catch (e) { /* storage optional */ }
+      if (HD.syncMenu) HD.syncMenu(); // the native View menu shows the level
+      return level;
+    }, function (err) {
+      if (zoomCur === level) zoomCur = prev; // the webview stayed where it was
+      throw err;
+    });
+  };
+  // dir: 1 in, -1 out, 0 back to 100%; clamps at both ends
+  HD.zoomStep = function (dir) {
+    var i = HD.ZOOM_STEPS.indexOf(zoomCur);
+    var next = dir === 0 ? 1 : HD.ZOOM_STEPS[Math.max(0, Math.min(HD.ZOOM_STEPS.length - 1, i + (dir > 0 ? 1 : -1)))];
+    return HD.setZoom(next).catch(function (err) {
+      if (app()) app().toast('Could not zoom: ' + ((err && err.message) || err), 'err');
+      return zoomCur;
+    });
+  };
+  // the webview starts at 100%; a failed apply leaves it (and zoomCur) there
+  if (savedZoom() !== 1) {
+    HD.setZoom(savedZoom()).catch(function (err) { console.error('Could not apply the saved zoom', err); });
+  }
 
   // back to the window: the project folder may have been renamed or moved
   // while we were away (a peer's rename arrives through the sync client)

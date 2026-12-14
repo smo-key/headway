@@ -119,6 +119,7 @@ async function main() {
   ['openBundleDoc', 'applyExternalEntities', 'presenceChanged', 'plansChanged', 'planShardChanged', 'resumeBundle', 'beforeClose', 'editingIds', 'flushBundle', 'closeBundleSession', 'userId']
     .forEach((m) => ok(typeof b.HA[m] === 'function', 'HeadwayApp.' + m + ' exists'));
   ['pickFolder', 'pathExists', 'exportBlob', 'readHeadway', 'writeHeadway'].forEach((m) => ok(typeof b.HD[m] === 'function', 'HeadwayDesktop.' + m + ' exists'));
+  ['claude', 'copilot'].forEach((c) => ok(b.HD[c] && typeof b.HD[c].path === 'function' && typeof b.HD[c].spawn === 'function', 'HeadwayDesktop.' + c + ' CLI bridge exists'));
   eq(b.info().docKind, 'xlsx', 'boots as a standalone document');
   ok(doc.body.classList.contains('start'), 'fresh launch shows the start page');
   ok(!window.localStorage.getItem('headway-user-v2'), 'no identity minted before it is needed');
@@ -308,6 +309,50 @@ async function main() {
   eq(JSON.parse(tauri.files.get(DIR + '/plans/' + pid + '/meta.json')).fields.meta.title, 'Shared Title', 'meta shard carries the title');
   eq(b.HD.bundleDir(), DIR, 'the folder already carries that name: not renamed');
   ok(await until(() => JSON.parse(tauri.files.get(PROJ + '/headway.json')).title === 'Shared Title'), '…only headway.json\'s title is rewritten');
+
+  section('a Jira status write never touches the meta field: colleagues\' meta edits survive it');
+  {
+    const metaPath = DIR + '/plans/' + pid + '/meta.json';
+    const before = JSON.parse(tauri.files.get(metaPath));
+    // two colleagues edited meta and wsColors; their shard has not reached us yet
+    const tPeer = new Date().toISOString();
+    const peer = JSON.parse(JSON.stringify(before));
+    peer.fields.meta.vision = 'peer vision';
+    peer.fields.meta.jira = Object.assign({}, peer.fields.meta.jira || {}, { sent: { 'HW-1': { owner: 'feature:x', f: {}, labels: [], type: 'Story', sprint: null } } });
+    peer.fieldsAt.meta = tPeer;
+    peer.fields.wsColors = Object.assign({}, peer.fields.wsColors || {}, { Peerstream: '#123456' });
+    peer.fieldsAt.wsColors = tPeer;
+    peer.updatedAt = tPeer; peer.updatedBy = 'peer-zz999'; peer.rev = before.rev + 1;
+    await tick(3);
+    // …while this (idle) machine writes the statuses it read from Jira
+    if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+    const wrote = b.HA.ai.commitQuiet('jira status', (s) => { s.jiraStatus = { status: { 'HW-1': { n: 'In Progress', c: 'indeterminate' } }, at: new Date().toISOString() }; });
+    ok(wrote === true, 'the status write went through');
+    mark = tauri.log.length;
+    await settle();
+    writes = shardWrites(tauri, mark);
+    eq(writes.map((w) => w.path), [metaPath + '.tmp'], 'the status write flushes only meta.json');
+    let disk = JSON.parse(tauri.files.get(metaPath));
+    eq(disk.fieldsAt.meta, before.fieldsAt.meta, 'the meta field keeps its stamp: a status write does not touch it');
+    eq(JSON.stringify(disk.fields.meta), JSON.stringify(before.fields.meta), '…nor its value');
+    ok(!!disk.fieldsAt.jiraStatus && disk.fieldsAt.jiraStatus > tPeer, 'jiraStatus is a field of its own, stamped by the write');
+    eq(disk.fields.jiraStatus.status['HW-1'].n, 'In Progress', 'the statuses are in meta.json');
+    // the colleagues' shard arrives
+    tauri.files.set(metaPath, JSON.stringify(peer));
+    await tauri.emitPaths(metaPath);
+    const live = b.state();
+    eq([live.meta.vision, live.meta.jira && live.meta.jira.sent && live.meta.jira.sent['HW-1'] && live.meta.jira.sent['HW-1'].type],
+      ['peer vision', 'Story'], 'a colleague\'s meta edit (and meta.jira.sent) survives the later status write');
+    eq(live.wsColors.Peerstream, '#123456', 'another colleague\'s wsColors edit survives too');
+    eq(live.jiraStatus && live.jiraStatus.status['HW-1'].n, 'In Progress', '…and so do the statuses');
+    // the next status write flushes the merged shard: all three on disk
+    b.HA.ai.commitQuiet('jira status', (s) => { s.jiraStatus = { status: { 'HW-1': { n: 'Done', c: 'done' } }, at: new Date().toISOString() }; });
+    await settle();
+    disk = JSON.parse(tauri.files.get(metaPath));
+    ok(disk.fields.meta.vision === 'peer vision' && disk.fields.wsColors.Peerstream === '#123456' && disk.fields.jiraStatus.status['HW-1'].n === 'Done',
+      'the next flush writes all three to disk');
+    eq(disk.fieldsAt.meta, tPeer, '…with the colleague\'s meta stamp kept');
+  }
 
   section('presence + editingIds');
   b.HA.presenceChanged('peer-zz999', { name: 'Peer', planId: pid, editing: [vId], ts: 1 });
@@ -1348,11 +1393,13 @@ async function fixes() {
   }
 }
 
-// ---- presence P1–P7: heartbeat file, peers → chips (patched, not rendered),
+// ---- presence P1–P7: heartbeat file, peers → peerByItem (no row chips),
 // ignored entries, removal, nudge toast, cleanup on close, web build
 const presenceWrites = (tauri, from) => tauri.log.slice(from || 0).filter((l) => l.op === 'writeTextFile' && l.path.indexOf('/presence/') >= 0);
 async function presence() {
-  const chipsOf = (S, id) => [...S.b.doc.querySelectorAll('.row.item[data-id="' + id + '"] .r-presence .avatar.presence')];
+  // presence chips were removed from rows (they shifted columns): anything chip-like is a failure
+  const chipsOf = (S, id) => [...S.b.doc.querySelectorAll('.row.item[data-id="' + id + '"] .r-presence, .row.item[data-id="' + id + '"] .avatar.presence')];
+  const peersOn = (S, id) => (S.b.info().peerByItem[id] || []).length;
   const PEER = 'peer-zz999';
 
   section('P1: heartbeat — presence/<userId>.json, never a commit');
@@ -1377,33 +1424,26 @@ async function presence() {
   ok(await until(() => { const p = JSON.parse(S.tauri.files.get(own)); return p.editing.length === 1 && p.editing[0] === S.vId; }), 'selection lands in editing on the next write');
   eq(S.b.info().docSaved, true, 'still clean after the selection write');
 
-  section('P2: a peer file → peerByItem + one ringed chip, patched in place (no full render)');
+  section('P2: a peer file → peerByItem; the row shows no chip');
   const peerPath = S.dir + '/presence/' + PEER + '.json';
   S.tauri.files.set(peerPath, JSON.stringify({ name: 'Zoe Quinn', planId: S.pid, editing: [S.vId], ts: Date.now() }));
   const ren1 = S.b.info().renderCount;
   await S.tauri.emitPaths(peerPath, 'create');
   ok(await until(() => (S.b.info().peerByItem[S.vId] || []).length === 1), 'peerByItem[X] has the peer');
   eq(S.b.info().peerByItem[S.vId][0], { id: PEER, name: 'Zoe Quinn' }, 'peer entry = {id, name}');
-  let chips = chipsOf(S, S.vId);
-  eq(chips.length, 1, 'one presence chip on the row');
-  eq(chips[0].textContent, S.b.RM.initialsOf('Zoe Quinn'), 'chip shows the initials (' + chips[0].textContent + ')');
-  ok(chips[0].textContent.length >= 1 && chips[0].textContent.length <= 3, 'initials are 1–3 chars');
-  eq(chips[0].getAttribute('title'), 'Zoe Quinn is here', 'chip title names the peer');
-  ok(chips[0].classList.contains('sm'), 'reuses the .avatar.sm look');
+  eq(chipsOf(S, S.vId).length, 0, 'no presence chip on the row');
   eq(S.b.info().renderCount, ren1, 'no full render for a presence change');
-  eq(S.b.doc.querySelectorAll('#rows .row.item .r-presence .avatar.presence').length, 1, 'no chip on any other row');
-  S.select(); // a full render also produces the chips
+  S.select(); // a full render does not produce chips either
   ok(S.b.info().renderCount > ren1, 'select() rendered');
-  eq(chipsOf(S, S.vId).length, 1, 'full render carries the chip too');
-  // more than three peers on one row → two chips + a +N bubble
+  eq(chipsOf(S, S.vId).length, 0, 'full render carries no chip');
+  eq(S.b.doc.querySelectorAll('#rows .r-presence, #rows .avatar.presence').length, 0, 'no chip anywhere in the rows');
+  // more peers on one row still derive (the nudge uses them), still no chips
   const others = ['peer-a1111', 'peer-b2222', 'peer-c3333'];
   others.forEach((id, i) => S.b.HA.presenceChanged(id, { name: 'Peer ' + 'ABC'[i], planId: S.pid, editing: [S.vId], ts: Date.now() }));
-  chips = chipsOf(S, S.vId);
-  eq(chips.length, 3, 'capped at three bubbles');
-  eq(chips.filter((c) => c.classList.contains('more')).length, 1, 'the last one is the +N bubble');
-  eq(chips[2].textContent, '+2', 'reads +2 (4 peers, 2 shown)');
+  eq(peersOn(S, S.vId), 4, 'four peers derived on the row');
+  eq(chipsOf(S, S.vId).length, 0, 'still no chips');
   others.forEach((id) => S.b.HA.presenceChanged(id, null));
-  eq(chipsOf(S, S.vId).length, 1, 'back to one chip');
+  eq(peersOn(S, S.vId), 1, 'back to one peer');
 
   section('P3: ignored — own id, another plan, a stale heartbeat');
   // a second RENDERED row (an item in a collapsed phase has no row to chip)
@@ -1424,22 +1464,22 @@ async function presence() {
   eq(chipsOf(S, otherId).length, 0, 'no chip from the stale file');
   S.tauri.files.delete(stalePath);
 
-  section('P4: removal clears the chip');
+  section('P4: removal clears the peer');
   S.tauri.files.delete(peerPath);
   await S.tauri.emitPaths(peerPath, 'remove');
-  ok(await until(() => chipsOf(S, S.vId).length === 0), 'remove event → chip gone');
+  ok(await until(() => peersOn(S, S.vId) === 0), 'remove event → peer gone');
   eq(S.b.info().peerByItem[S.vId], undefined, 'peerByItem cleared');
   eq(S.b.info().peers[PEER], undefined, 'peer dropped from peers');
   // and the null form of presenceChanged
   S.b.HA.presenceChanged(PEER, { name: 'Zoe Quinn', planId: S.pid, editing: [S.vId], ts: Date.now() });
-  eq(chipsOf(S, S.vId).length, 1, 'chip back');
+  eq(peersOn(S, S.vId), 1, 'peer back');
   S.b.HA.presenceChanged(PEER, null);
-  eq(chipsOf(S, S.vId).length, 0, 'presenceChanged(id, null) clears it');
+  eq(peersOn(S, S.vId), 0, 'presenceChanged(id, null) clears it');
 
   section('P5: nudge — a flush touching a peer\'s row toasts once per item per minute');
   S.tauri.files.set(peerPath, JSON.stringify({ name: 'Zoe Quinn', planId: S.pid, editing: [S.vId], ts: Date.now() }));
   await S.tauri.emitPaths(peerPath, 'create');
-  ok(await until(() => chipsOf(S, S.vId).length === 1), 'peer back on the row');
+  ok(await until(() => peersOn(S, S.vId) === 1), 'peer back on the row');
   const seen = [];
   const mo = new S.b.window.MutationObserver((muts) => muts.forEach((m) => m.addedNodes.forEach((n) => { if (n.textContent) seen.push(n.textContent); })));
   mo.observe(S.b.doc.querySelector('#toasts'), { childList: true });
@@ -1484,10 +1524,8 @@ async function presence() {
   moDel.disconnect();
   // a hostile peer name renders as text, never markup
   S.b.HA.presenceChanged(PEER, { name: 'Zoe <b>Q</b> & "Co"', planId: S.pid, editing: [S.vId], ts: Date.now() });
-  const hot = chipsOf(S, S.vId);
-  eq(hot.length, 1, 'chip for the odd-named peer');
-  ok(hot[0].innerHTML.indexOf('<b>') === -1 && hot[0].querySelector('b') === null, 'name markup is escaped in the chip');
-  eq(hot[0].getAttribute('title'), 'Zoe <b>Q</b> & "Co" is here', 'title carries the raw name as text');
+  eq(S.b.info().peerByItem[S.vId][0].name, 'Zoe <b>Q</b> & "Co"', 'odd name kept as raw text');
+  eq(chipsOf(S, S.vId).length, 0, 'no chip markup for the odd-named peer');
   S.b.HA.presenceChanged(PEER, { name: 'Zoe Quinn', planId: S.pid, editing: [S.vId], ts: Date.now() });
 
   section('P6: closeBundleSession / beforeClose remove our file and stop the heartbeat');

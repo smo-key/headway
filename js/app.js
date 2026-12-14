@@ -123,12 +123,12 @@
   var historyMemo = null;    // merged, plan-filtered view; dropped on any change
   var resumeInfo = null;     // {marker, activePlanId} from the ui snapshot, consumed by resumeBundle()
   var bundleMarker = null;   // <Project>/<Project>.headway of the open project (recents, resume)
+  var bundleDocId = null;    // headway.json docId of the open project (per-document local prefs)
   var planDocCache = {};     // planId → assembled state for the Compare overlay
   var planLoading = {};      // planId → true while its readPlan is in flight
   var deferredExternal = []; // peer envelopes held back while a drag touches their entity
   var peers = {};            // userId → presence object as read (own id / stale / other plans filtered at derive time)
   var peerByItem = {};       // itemId → [{id, name}] live peers on that row (derived from peers)
-  var peerSig = '';          // canonical string of peerByItem: chips are patched only when it changes
   var presenceOn = false;    // heartbeat armed (bundle mode, desktop only)
   var presenceTimer = null;  // next heartbeat (self-rearming timeout: the test harness caps timeouts, not intervals)
   var presenceThrottle = null; // pending selection-change write
@@ -772,16 +772,65 @@
         $('[data-m=later]', host).onclick = closeModal;
       });
   }
+  // what commitQuiet wrote is never undone: the Jira statuses ride across
+  // an undo/redo snapshot swap. So do the last-sent records (meta.jira.sent):
+  // they describe what Jira holds, and an undo across a sync must not make
+  // the next sync re-send what Jira already has (or overwrite its edits).
+  function keepQuiet(next) {
+    if (state.jiraStatus) next.jiraStatus = RM.clone(state.jiraStatus);
+    var j = state.meta.jira;
+    if (j && j.sent) {
+      next.meta.jira = next.meta.jira || {};
+      next.meta.jira.sent = RM.clone(j.sent);
+    }
+    // the type changes an automatic run held back (or a manual one could not
+    // make) describe Jira too: undo past a manual sync must not bring back
+    // what it applied
+    if (j && j.retypesHeld) {
+      next.meta.jira = next.meta.jira || {};
+      next.meta.jira.retypesHeld = RM.clone(j.retypesHeld);
+    } else if (next.meta.jira) delete next.meta.jira.retypesHeld;
+    return next;
+  }
+  // text being typed where render() would replace it: a focused text-like
+  // input, textarea, select or rich editor in the rendered views (panel,
+  // rows, headers, view bodies). Buttons, checkboxes, the assistant drawer,
+  // dialogs, menus and the static topbar / row filter never count.
+  var NON_TEXT_INPUTS = /^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/i;
+  var QUIET_SAFE = '#aiDrawer, #modalHost, #popover, #topbar, #filterCell';
+  function fieldBusy() {
+    var ae = document.activeElement;
+    if (!ae || ae === document.body || !ae.closest) return false;
+    var text = ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' ||
+      (ae.tagName === 'INPUT' && !NON_TEXT_INPUTS.test(ae.type || 'text')) ||
+      ae.isContentEditable || !!ae.closest('[contenteditable="true"]');
+    return text && !ae.closest(QUIET_SAFE);
+  }
+  // a quiet write refused while busy waits here (one slot, the latest wins)
+  // and lands as soon as the field is left or the drag ends
+  var quietPending = null;
+  function flushQuietSoon() {
+    if (!quietPending) return;
+    setTimeout(function () {
+      if (!quietPending || readOnly || wz || !state || drag || fieldBusy()) return;
+      var held = quietPending;
+      quietPending = null;
+      if (held.title !== state.meta.title) return; // another document is open now
+      held.fn(state);
+      afterChange();
+    }, 0);
+  }
+  document.addEventListener('focusout', flushQuietSoon, true);
   function undo() {
     if (wz || !undoStack.length) return;
     redoStack.push(JSON.stringify(state));
-    state = JSON.parse(undoStack.pop());
+    state = keepQuiet(JSON.parse(undoStack.pop()));
     afterChange();
   }
   function redo() {
     if (wz || !redoStack.length) return;
     undoStack.push(JSON.stringify(state));
-    state = JSON.parse(redoStack.pop());
+    state = keepQuiet(JSON.parse(redoStack.pop()));
     afterChange();
   }
   function afterChange() {
@@ -1183,6 +1232,7 @@
   // envelopes held back during a drag land once every drag-end handler ran —
   // pointer-up, a cancelled pointer, or an Escape that ended the drag
   function drainDeferred() {
+    flushQuietSoon(); // a held quiet write (Jira statuses) lands with the drag's end too
     if (!deferredExternal.length) return;
     setTimeout(function () {
       if (drag || wz || !deferredExternal.length) return;
@@ -1229,6 +1279,7 @@
     bundleDir = dir;
     bundleMarker = res.marker || (HeadwayDesktop.markerPath ? HeadwayDesktop.markerPath() : null);
     activePlanId = res.planId;
+    bundleDocId = (res.headway && res.headway.docId) || null;
     planList = RMBundle.mergePlanList([], res.plans || []);
     lastCanon = {}; lastEnv = {};
     RMBundle.KINDS.forEach(function (kind) {
@@ -1330,7 +1381,7 @@
     closing = flushBundle().catch(function () { /* toasted already */ }).then(function () {
       return stopPresence(bundleDir, userId()); // heartbeat off + our file gone before the session forgets the folder
     }).then(function () {
-      docKind = 'xlsx'; bundleDir = null; bundleMarker = null; activePlanId = null; planList = [];
+      docKind = 'xlsx'; bundleDir = null; bundleMarker = null; bundleDocId = null; activePlanId = null; planList = [];
       lastCanon = {}; lastEnv = {}; pendingHistory = []; ownLines = [];
       localAt = {}; localVal = {}; planGone = false; detached = false;
       historyCache = null; historyMemo = null; historyLoad = null;
@@ -1479,7 +1530,7 @@
   }
   function startPresence() {
     stopPresenceTimers();
-    peers = {}; peerByItem = {}; peerSig = ''; nudgedAt = {};
+    peers = {}; peerByItem = {}; nudgedAt = {};
     presenceSig = ''; presenceLastAt = 0;
     if (!window.HeadwayDesktop || typeof HeadwayDesktop.writePresence !== 'function') return;
     presenceOn = true;
@@ -1494,7 +1545,7 @@
   // it too, but this runs BEFORE the session resets, after any write in flight
   function stopPresence(dir, uid) {
     stopPresenceTimers();
-    peers = {}; peerByItem = {}; peerSig = ''; nudgedAt = {};
+    peers = {}; peerByItem = {}; nudgedAt = {};
     presenceSig = '';
     if (!dir || !window.HeadwayDesktop || typeof HeadwayDesktop.removePresence !== 'function') return Promise.resolve();
     return presenceWrite.then(function () {
@@ -1518,34 +1569,6 @@
       });
     });
     peerByItem = by;
-    var sig = JSON.stringify(by);
-    if (sig !== peerSig) { peerSig = sig; renderPresence(); }
-  }
-  // initials chips for the peers on one row (the .avatar.sm look, ringed);
-  // at most three bubbles — the last becomes +N when more are here
-  function presenceChips(itemId) {
-    var list = peerByItem[itemId] || [];
-    if (!list.length) return '';
-    var max = 3, shown = list.length > max ? max - 1 : list.length, out = '';
-    list.slice(0, shown).forEach(function (p) {
-      out += '<span class="avatar sm presence" title="' + esc(p.name + ' is here') + '" style="background:' +
-        RM.avatarColor(p.name) + '">' + esc(RM.initialsOf(p.name)) + '</span>';
-    });
-    if (list.length > shown) {
-      var rest = list.slice(shown).map(function (p) { return p.name; });
-      out += '<span class="avatar sm more presence" title="' + esc(rest.join(', ') + ' are here') + '">+' + rest.length + '</span>';
-    }
-    return out;
-  }
-  function presenceSlot(itemId) { return '<span class="r-presence">' + presenceChips(itemId) + '</span>'; }
-  // patch the chips in place — a peer moving between rows is not a document
-  // change and must not cost a full render (or disturb an edit in progress)
-  function renderPresence() {
-    $$('.row.item[data-id] .r-presence', rowsEl).forEach(function (slot) {
-      var row = slot.closest('.row');
-      var html = presenceChips(row ? row.dataset.id : '');
-      if (slot.innerHTML !== html) slot.innerHTML = html;
-    });
   }
   // a flush touches an item a peer is on: say so, once per item per minute.
   // Advisory — the write goes ahead regardless (the merge is deterministic)
@@ -2726,7 +2749,8 @@
     ['start', 'Start', 88, 64],
     ['deadline', 'Deadline', 88, 64],
     ['workstream', 'Workstream', 130, 80],
-    ['epic', 'Epic', 150, 80]
+    ['epic', 'Epic', 150, 80],
+    ['jiraStatus', 'Jira status', 110, 64]
   ];
   // fixed columns follow the project's feature switches; the assessment
   // column's label follows its scheme (Risk / Confidence / Priority)
@@ -2736,6 +2760,7 @@
       if (c[0] === 'risk') return RM.riskEnabled(state) || RM.riskEnabled(state, 'story');
       if (c[0] === 'priority') return RM.priorityEnabled(state);
       if (c[0] === 'workstream') return state.meta.workstreamsEnabled;
+      if (c[0] === 'jiraStatus') return !!(state.meta.jira && state.meta.jira.project);
       return true;
     }).map(function (c) {
       if (c[0] !== 'risk') return c;
@@ -2769,6 +2794,12 @@
   function priTierColor(v, kind) {
     var t = RM.PRIORITY_TIERS.indexOf(RM.priorityTier(state, v, kind));
     return t === -1 ? RM.PALETTE.neutral : RM.PRIORITY_RAMP[t];
+  }
+
+  // the read-only Jira status pill for a key ('' without a key or a status)
+  function jiraPill(key) {
+    var js = state.jiraStatus;
+    return key && js && js.status && window.HeadwayJira ? HeadwayJira.statusPillHtml(js.status[key], js.at) : '';
   }
 
   function riskValueLabel(v, kind) {
@@ -4377,10 +4408,15 @@
     return RM.sprintNumForWeek(meta, Math.max(0, Math.min(meta.numWeeks - 1, Math.ceil(end / SPW()) - 1)));
   }
   // stories of one feature that belong to sprint `num` (null = unscheduled):
-  // a story's own timeline decides when it has one, else it follows the feature
+  // a story's own timeline decides when it has one. Without one, story level
+  // lists it under Unscheduled whatever the feature's schedule (it isn't
+  // planned into a sprint yet); feature level's points totals still let it
+  // ride with its feature's row (`featIn`: the feature lists in `num`)
   function sprStoriesOf(it, num, featIn) {
+    var storyLvl = sprLevel === 'story';
     return (it.stories || []).filter(function (st) {
       if (sprHasOwn(st)) return num != null && sprFirstNum(st) === num;
+      if (storyLvl) return num == null;
       return num == null ? it.startDay == null : featIn;
     });
   }
@@ -4802,13 +4838,9 @@
     var cx = e.clientX, cy = e.clientY;
     if (row.dataset.spst) {
       var sid = row.dataset.spst;
-      var stX = storyById(itX, sid);
       openContextMenu(cx, cy, [
         sprRenameEntry(row),
         { icon: 'calendar-range', label: 'Move to sprint…', fn: function () { openContextMenu(cx, cy, moveStorySprintMenu(cid, sid)); } },
-        stX && sprHasOwn(stX) ? { icon: 'corner-down-right', label: 'With feature', fn: function () {
-          commit('story with feature', function (s) { RM.moveStoryToSprint(s, cid, sid, null, sid); });
-        } } : null,
         state.team.length ? { icon: 'users', label: 'Assign…', fn: function () { openContextMenu(cx, cy, storyAssignMenuItems(cid, sid), ASSIGN_DD); } } : null,
         moveStoryFeatureEntry(cx, cy, cid, sid),
         flagMenuEntries(cid, sid)[0], flagMenuEntries(cid, sid)[1] || null, noAutoEntry(cid, sid),
@@ -4897,8 +4929,11 @@
     var num = sprSecNum(t.sec), moved = t.sec !== d.fromSec;
     if (d.stId) {
       if (!moved && !t.beforeStId) { render(); return; }
+      // story level lists a story by its own schedule only (none: Unscheduled),
+      // so the target section is always right: a sprint schedules it there,
+      // Unscheduled clears it, and a same-section drop keeps that state
       commit(moved ? 'move story to sprint' : 'reorder story', function (s) {
-        RM.moveStoryToSprint(s, d.id, d.stId, moved ? num : sprHasOwn(storyById(RM.itemById(s, d.id) || {}, d.stId)) ? num : null, t.beforeStId);
+        RM.moveStoryToSprint(s, d.id, d.stId, num, t.beforeStId);
       });
       return;
     }
@@ -5531,7 +5566,8 @@
           '" tabindex="0" role="button" data-act="priority" title="' +
           esc(priChipTitle(it)) + '">' + priChipContent(it) + '</span>',
         assignees: '<span class="r-ws sc-chip" tabindex="0" role="button" data-act="asg" title="Assignees">' +
-          (avatarStack(it.assignees) || '<i class="dws">+</i>') + '</span>'
+          (avatarStack(it.assignees) || '<i class="dws">+</i>') + '</span>',
+        jiraStatus: jiraPill(it.jiraKey)
       };
       allScopeCols().forEach(function (c) {
         if (isFixedColKey(c[0])) {
@@ -5623,12 +5659,13 @@
               '" tabindex="0" role="button" data-act="deadline" title="' +
               esc('Hard deadline' + (lateP ? '\nThe item runs past its deadline' : '')) + '">' +
               (it.deadline ? esc(RM.fmtShort(RM.parseISO(it.deadline))) : '') + '</span>';
-          })()
+          })(),
+          jkey: '<span class="r-jkey" title="Jira key">' + esc(it.jiraKey || '') + '</span>',
+          jstat: '<span class="r-jstat">' + jiraPill(it.jiraKey) + '</span>'
         };
         return plColsVisible().map(function (k) { return chips[k]; }).join('');
       })()) +
       warnBadge(it) +
-      presenceSlot(it.id) +
       '</div>' +
       '<div class="row-lane">' + laneInner + dlHtml + '</div>' +
       '</div>');
@@ -5678,6 +5715,8 @@
                 esc('Story deadline' + (stLateP ? '\nThe story runs past its deadline' : '')) + '">' +
                 (st.deadline ? esc(RM.fmtShort(RM.parseISO(st.deadline))) : '') + '</span>';
             }
+            if (k === 'jkey') return '<span class="r-jkey" title="Jira key">' + esc(st.jiraKey || '') + '</span>';
+            if (k === 'jstat') return '<span class="r-jstat">' + jiraPill(st.jiraKey) + '</span>';
             // keep the column aligned even when the story scale is off
             return storyChipHtml(k, st, 'data-act') ||
               '<span class="' + (k === 'size' ? 'r-size' : k === 'dur' ? 'r-wk' : k === 'cap' ? 'r-cap'
@@ -5712,6 +5751,7 @@
                 // stories rank on their own priority scheme (never RICE)
                 if (key === 'priority' && RM.priorityEnabled(state, 'story')) return stFix(storyChipHtml('pri', st, 'data-act', ''));
                 if (key === 'duration') return stFix(storyChipHtml('dur', st, 'data-act', ''));
+                if (key === 'jiraStatus') return stFix(jiraPill(st.jiraKey));
                 if (key === 'start') {
                   return stFix('<span class="r-ws sc-chip" tabindex="0" role="button" data-act="st-startd" title="Story start">' +
                     (st.startDay != null ? esc(RM.fmtShort(RM.dayToDate(state.meta, st.startDay))) : '') + '</span>');
@@ -6367,8 +6407,8 @@
 
       sec('integrations', 'Integrations', '',
         '<label class="p-lab">Jira key</label>' +
-        '<input data-f="jiraKey" placeholder="e.g. HW-12" value="' + esc(it.jiraKey || '') +
-        '" style="width:100%" title="Jira issue key">') +
+        '<div class="p-jira"><input data-f="jiraKey" placeholder="e.g. HW-12" value="' + esc(it.jiraKey || '') +
+        '" title="Jira issue key">' + jiraPill(it.jiraKey) + '</div>') +
 
       '<datalist id="wsList"><option>Product</option><option>Data</option><option>Process</option><option>Product / Process</option><option>All</option></datalist>';
     if (window.lucide) lucide.createIcons();
@@ -6501,8 +6541,8 @@
       sec2('deps', 'Dependencies', stDeps) +
       sec2('integrations', 'Integrations',
         '<label class="p-lab">Jira key</label>' +
-        '<input data-stf="jiraKey" placeholder="e.g. HW-13" value="' + esc(st.jiraKey || '') +
-        '" style="width:100%" title="Jira issue key">');
+        '<div class="p-jira"><input data-stf="jiraKey" placeholder="e.g. HW-13" value="' + esc(st.jiraKey || '') +
+        '" title="Jira issue key">' + jiraPill(st.jiraKey) + '</div>');
     if (window.lucide) lucide.createIcons();
     var pn = $('.p-name', panel);
     if (pn) { pn.style.height = 'auto'; pn.style.height = pn.scrollHeight + 'px'; }
@@ -8391,7 +8431,7 @@
       commit('unschedule', function (s) { RM.moveItemToSprint(s, itemId, null, null); });
     } }]);
   }
-  // story variant: a sprint gives the story its own timeline; "With feature" drops it
+  // story variant: a sprint gives the story its own timeline; "Unscheduled" drops it
   // "Move to feature…": every other feature, searchable by title; the story
   // lands at the end of the target's story list and the selection follows
   function moveStoryToFeature(itemId, stId, toItemId) {
@@ -8427,8 +8467,8 @@
       return { label: esc(sprintLabel(n)), checked: cur === n, fn: function () {
         commit('move story to sprint', function (s) { RM.moveStoryToSprint(s, itemId, stId, n, stId); });
       } };
-    }).concat([{ sep: true }, { icon: 'corner-down-right', label: 'With feature', checked: cur == null, fn: function () {
-      commit('story with feature', function (s) { RM.moveStoryToSprint(s, itemId, stId, null, stId); });
+    }).concat([{ sep: true }, { icon: 'inbox', label: 'Unscheduled', checked: cur == null, fn: function () {
+      commit('unschedule story', function (s) { RM.moveStoryToSprint(s, itemId, stId, null, stId); });
     } }]);
   }
   function setEpicMenu(itemId, withNew) {
@@ -9587,7 +9627,7 @@
     else if (drag.kind === 'ghost') ghostDragMove(e);
     else if (drag.kind === 'row') rowDragMove(e);
     else if (drag.kind === 'marquee') marqueeMove(e);
-    else if (drag.kind === 'strow') strowMove(e);
+    else if (drag.kind === 'strow') storyDropMove(e, false);
     else if (drag.kind === 'phspan') phSpanDragMove(e, dx);
     else if (drag.kind === 'port') portDragMove(e);
     else if (drag.kind === 'scol') scolDragMove(e);
@@ -9617,11 +9657,13 @@
         var r = board.getBoundingClientRect();
         var e = drag.lastE;
         var Z = 56, moved = false;
-        if (drag.kind === 'row' || drag.kind === 'port') {
+        // vertical drags scroll up/down; the rest scroll sideways
+        var vDrag = drag.kind === 'row' || drag.kind === 'strow' || (drag.kind === 'stbar' && drag.axis === 'y');
+        if (vDrag || drag.kind === 'port') {
           if (e.clientY < r.top + Z + 40) { board.scrollTop -= Math.ceil((r.top + Z + 40 - e.clientY) / 4); moved = true; }
           else if (e.clientY > r.bottom - Z) { board.scrollTop += Math.ceil((e.clientY - (r.bottom - Z)) / 4); moved = true; }
         }
-        if (drag.kind !== 'row') {
+        if (!vDrag) {
           var laneLeft = r.left + leftW();
           if (e.clientX < laneLeft + Z && e.clientX > r.left) { board.scrollLeft -= Math.ceil((laneLeft + Z - e.clientX) / 4); moved = true; }
           else if (e.clientX > r.right - Z) {
@@ -9658,7 +9700,7 @@
     else if (d.kind === 'stbar') stBarDragEnd(d);
     else if (d.kind === 'ghost') ghostDragEnd(d, e);
     else if (d.kind === 'row') rowDragEnd(d, e);
-    else if (d.kind === 'strow') strowEnd(d);
+    else if (d.kind === 'strow') storyDropEnd(d);
     else if (d.kind === 'marquee') marqueeEnd(d);
     else if (d.kind === 'phspan') phSpanDragEnd(d);
     else if (d.kind === 'port') portDragEnd(d);
@@ -9684,7 +9726,11 @@
     if (d.vIndicator) d.vIndicator.remove();
     if (d.preview) d.preview.remove();
     if (d.kind === 'port') { $('#tempLink').setAttribute('hidden', ''); }
+    if (d.kind === 'strow' || d.kind === 'stbar') clearStoryDrop(d);
     dragConsumedClick = !!d.moved;
+    // a story bar mid-drag (either axis) is .dragging and may sit off its
+    // dates: draw it back where it belongs
+    if (d.kind === 'stbar' && d.moved) render();
   });
 
   function daysFromDx(dx) { return Math.round(dx / dayPx()); }
@@ -9811,20 +9857,32 @@
     if (rippleMoved) toast('Moved ' + rippleMoved + ' chained item(s) along');
   }
 
-  // story bars: move / edge-resize, no ports, no ripple, no auto-order
+  // story bars: move / edge-resize, no ports, no ripple, no auto-order.
+  // A body drag locks to one axis once past STBAR_AXIS_PX: mostly sideways
+  // moves it in time, mostly vertical moves it between stories / features
+  // (dates kept). Edge handles are time-only.
+  var STBAR_AXIS_PX = 5;
   function startStoryBarDrag(e, itemId, stId, mode, el) {
     var st = storyById(RM.itemById(state, itemId) || {}, stId);
     if (!st || st.startDay == null) return;
     drag = {
       kind: 'stbar', mode: mode, itemId: itemId, stId: stId,
       x0: e.clientX, y0: e.clientY, start0: st.startDay, dur0: st.durDays,
-      el: el, moved: false
+      el: el, moved: false, axis: mode === 'move' ? null : 'x', indicator: null
     };
+    // capture only re-targets events; the drop target is found by row
+    // geometry, never by hit-testing, so it still works in the vertical mode
     el.setPointerCapture && el.setPointerCapture(e.pointerId);
     e.preventDefault();
   }
 
   function stBarDragMove(e, dx) {
+    if (!drag.axis) {
+      var dy = e.clientY - drag.y0;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < STBAR_AXIS_PX) return;
+      drag.axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
+    }
+    if (drag.axis === 'y') { drag.el.classList.add('dragging'); storyDropMove(e, true); return; }
     var dd = daysFromDx(dx);
     var su = e.altKey ? 1 : snapUnit('story');
     var sn = e.altKey ? function (d) { return d; } : function (d) { return snapTo(d, 'story'); };
@@ -9852,6 +9910,7 @@
   }
 
   function stBarDragEnd(d) {
+    if (d.axis === 'y') { storyDropEnd(d); return; }
     if (d.ns == null) return;
     commit(d.mode === 'move' ? 'move story' : 'resize story', function (s) {
       var st = storyById(RM.itemById(s, d.itemId) || {}, d.stId);
@@ -9941,49 +10000,80 @@
     commit('reorder', function (s) { applyDrop(s, d.itemId, r); });
   }
 
-  // story rows drag among story rows: reorder inside a feature, or drop into
-  // another feature (before one of its stories, or on its "add story" row)
-  function strowMove(e) {
+  // stories drag among story rows — by the left-pane row (strow) or by a
+  // story bar dragged vertically (stbar, axis 'y'): reorder inside a feature,
+  // drop between the stories of another open feature, or onto a collapsed
+  // (or story-less) feature's row, which appends the story as its last one
+  function storyDropTarget(clientY) {
+    var els = $$('#rows .row.story, #rows .row.item:not(.ms)').filter(function (el) {
+      return el.classList.contains('story') ||
+        !rowsEl.querySelector('.row.story[data-id="' + el.dataset.id + '"]');
+    });
+    // a story row's lower half means "after it": before the next story of
+    // the same feature, or at that feature's end
+    function after(i) {
+      var el = els[i], nx = els[i + 1];
+      var same = nx && nx.classList.contains('story') && nx.dataset.id === el.dataset.id;
+      return { toItemId: el.dataset.id, beforeStId: same ? (nx.dataset.story || null) : null,
+        y: el.getBoundingClientRect().bottom };
+    }
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i], r = el.getBoundingClientRect();
+      if (clientY >= r.bottom) continue;
+      if (el.classList.contains('item')) return { toItemId: el.dataset.id, beforeStId: null, y: r.top, into: el };
+      if (clientY < r.top + r.height / 2) return { toItemId: el.dataset.id, beforeStId: el.dataset.story || null, y: r.top };
+      return after(i);
+    }
+    if (!els.length) return null;
+    var last = els[els.length - 1];
+    if (last.classList.contains('item')) return { toItemId: last.dataset.id, beforeStId: null, y: last.getBoundingClientRect().top, into: last };
+    return after(els.length - 1);
+  }
+  // follow the pointer with the drop indicator (a line between story rows,
+  // or the collapsed feature row lit up); wide spans the visible lane too
+  function storyDropMove(e, wide) {
     if (!drag.indicator) {
       drag.indicator = document.createElement('div');
       drag.indicator.className = 'drop-indicator';
+      if (wide) drag.indicator.style.width = board.clientWidth + 'px';
       grid.appendChild(drag.indicator);
       var srcEl = rowsEl.querySelector('.row.story[data-story="' + drag.stId + '"]');
       if (srcEl) srcEl.classList.add('drag-row-ghost');
     }
-    var els = $$('#rows .row.story');
-    var target = null;
-    for (var i = 0; i < els.length; i++) {
-      var r = els[i].getBoundingClientRect();
-      if (e.clientY < r.top + r.height / 2) { target = { beforeEl: els[i], y: r.top }; break; }
-    }
-    if (!target && els.length) {
-      var lr = els[els.length - 1].getBoundingClientRect();
-      target = { beforeEl: els[els.length - 1], y: lr.top };
-    }
+    var target = storyDropTarget(e.clientY);
     drag.target = target;
-    if (target) {
+    $$('#rows .row.drop-into').forEach(function (el) { if (!target || el !== target.into) el.classList.remove('drop-into'); });
+    if (target && target.into) {
+      target.into.classList.add('drop-into');
+      drag.indicator.style.display = 'none';
+    } else if (target) {
       var g = grid.getBoundingClientRect();
       drag.indicator.style.top = (target.y - g.top) + 'px';
-      drag.indicator.style.left = board.scrollLeft + 'px';
+      drag.indicator.style.left = board.scrollLeft + 'px'; // stay under the frozen column
       drag.indicator.style.display = '';
     } else {
       drag.indicator.style.display = 'none';
     }
   }
-  function strowEnd(d) {
+  function clearStoryDrop(d) {
+    if (d.indicator) d.indicator.remove();
     var srcEl = rowsEl.querySelector('.row.story[data-story="' + d.stId + '"]');
     if (srcEl) srcEl.classList.remove('drag-row-ghost');
-    var t = d.target;
-    if (!t || !t.beforeEl) { render(); return; }
-    var toItemId = t.beforeEl.dataset.id;
-    var beforeStId = t.beforeEl.classList.contains('story-add') ? null : t.beforeEl.dataset.story;
-    if (beforeStId === d.stId) { render(); return; }
+    $$('#rows .row.drop-into').forEach(function (el) { el.classList.remove('drop-into'); });
+  }
+  // one "move story" undo step; the story keeps its dates and follows its
+  // new feature's workstream and epic. Dropping it where it already is is a no-op.
+  function commitStoryMove(fromItemId, stId, toItemId, beforeStId) {
+    var cur = RM.itemById(state, fromItemId);
+    var curIds = ((cur && cur.stories) || []).map(function (x) { return x.id; });
+    var ci = curIds.indexOf(stId);
+    if (ci === -1 || (toItemId === fromItemId &&
+        (beforeStId === stId || beforeStId === (curIds[ci + 1] || null)))) { render(); return; }
     commit('move story', function (s) {
-      var from = RM.itemById(s, d.itemId);
-      var st = from && (from.stories || []).filter(function (x) { return x.id === d.stId; })[0];
+      var from = RM.itemById(s, fromItemId);
+      var st = from && (from.stories || []).filter(function (x) { return x.id === stId; })[0];
       if (!st) return;
-      from.stories = from.stories.filter(function (x) { return x.id !== d.stId; });
+      from.stories = from.stories.filter(function (x) { return x.id !== stId; });
       var to = RM.itemById(s, toItemId);
       if (!to || to.milestone) { st.order = RM.orderAfterAll(from.stories); from.stories.push(st); return; }
       var at = to.stories.length;
@@ -9994,8 +10084,23 @@
       st.order = orderAt(to.stories, at); // the key follows the row
       to.stories.splice(at, 0, st);
       // the selection follows the moved story to its new feature
-      if (selStory === d.stId) selectedId = toItemId;
+      if (selStory === stId) selectedId = toItemId;
     });
+  }
+  function storyDropEnd(d) {
+    clearStoryDrop(d);
+    if (!d.target) { render(); return; }
+    commitStoryMove(d.itemId, d.stId, d.target.toItemId, d.target.beforeStId);
+  }
+  // Escape ends a story drag (row or bar) with nothing applied
+  function cancelStoryDrag() {
+    var d = drag; drag = null;
+    document.body.classList.remove('dragging-x');
+    dragTip.hidden = true;
+    clearStoryDrop(d);
+    dragConsumedClick = !!d.moved;
+    render(); // a time drag put the bar somewhere: put it back
+    drainDeferred(); // peer envelopes held for the drag land now
   }
 
   // Where does the insertion point sit? Determine governing phase + before-item.
@@ -10513,15 +10618,26 @@
       } },
       state.meta.capacityEnabled ? { icon: 'zap', label: 'Auto timeline: the \u26a1 button on a phase band', disabled: true, fn: function () {} } : null,
       { sep: true },
-      // the keys work on Planning; ⌘scroll over the timeline zooms too
-      { icon: 'zoom-in', label: 'Zoom in', kbd: '⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1.2); } },
-      { icon: 'zoom-out', label: 'Zoom out', kbd: '⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { zoomBy(1 / 1.2); } },
+    ].concat(window.__TAURI__ && window.HeadwayDesktop && window.HeadwayDesktop.zoomStep ? [
+      // whole-window zoom (desktop; a browser has its own)
+      { icon: 'zoom-in', label: 'Zoom In', kbd: '⌘+', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(1); } },
+      { icon: 'zoom-out', label: 'Zoom Out', kbd: '⌘−', fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(-1); } },
+      { icon: 'scan', label: 'Actual Size (' + Math.round(window.HeadwayDesktop.zoomLevel() * 100) + '%)', kbd: '⌘0',
+        fn: function () { if (modalHost.hidden) window.HeadwayDesktop.zoomStep(0); } },
+      { sep: true }
+    ] : []).concat([
+      // the zoom items also back native macOS accelerators, which fire even
+      // with a dialog up: each guards itself like the key handler does.
+      // ⌥⌘+ / ⌥⌘− work on Planning; ⌘scroll over the timeline zooms too; the
+      // items act where the zoom cluster shows (Planning, Budgeting)
+      { icon: 'zoom-in', label: 'Zoom timeline in', kbd: '⌥⌘+', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1.2); } },
+      { icon: 'zoom-out', label: 'Zoom timeline out', kbd: '⌥⌘−', title: 'Also ⌘scroll over the timeline', fn: function () { if (modalHost.hidden && (view === 'planning' || view === 'budget')) zoomBy(1 / 1.2); } },
       { icon: 'crosshair', label: 'Scroll to today', fn: goToday },
       { sep: true },
     ].concat(themeMenuItems())
       // macOS lost the native File menu (its actions moved to the app menu) —
       // keep the start page reachable from View there
-      .concat(isMacDesktop ? [{ sep: true }, { icon: 'house', label: 'Start page', fn: showStart }] : []))).filter(Boolean);
+      .concat(isMacDesktop ? [{ sep: true }, { icon: 'house', label: 'Start page', fn: showStart }] : [])))).filter(Boolean);
   }
 
   var openMenuName = null;
@@ -10855,11 +10971,13 @@
     ws: ['WS', 'Workstream', 96, 44],
     epic: ['Epic', 'Epic', 96, 44],
     start: ['Start', 'Start date', 62, 40],
-    deadline: ['Due', 'Deadline', 62, 40]
+    deadline: ['Due', 'Deadline', 62, 40],
+    jkey: ['Key', 'Jira key', 64, 40],
+    jstat: ['Jira', 'Jira status (read-only)', 84, 40]
   };
-  var PL_KEYS = ['size', 'pri', 'risk', 'dur', 'asg', 'cap', 'mult', 'ws', 'epic', 'start', 'deadline'];
+  var PL_KEYS = ['size', 'pri', 'risk', 'dur', 'asg', 'cap', 'mult', 'ws', 'epic', 'start', 'deadline', 'jkey', 'jstat'];
   // the fixed fields added later stay out of the way until asked for
-  var PL_DEFAULT_HIDDEN = ['ws', 'epic', 'start', 'deadline'];
+  var PL_DEFAULT_HIDDEN = ['ws', 'epic', 'start', 'deadline', 'jkey', 'jstat'];
   function plHidden(k) {
     return plColHide[k] != null ? !!plColHide[k] : PL_DEFAULT_HIDDEN.indexOf(k) !== -1;
   }
@@ -12048,6 +12166,7 @@
         if (!RM.riskEnabled(state) && !RM.riskEnabled(state, 'story')) offNotes.push('Risk (pick a scheme in Sizing, priority & risk)');
         if (!RM.priorityEnabled(state) && !RM.priorityEnabled(state, 'story')) offNotes.push('Priority (pick a scheme in Sizing, priority & risk)');
         if (!state.meta.workstreamsEnabled) offNotes.push('Workstream (enable in Organization)');
+        if (!(state.meta.jira && state.meta.jira.project)) offNotes.push('Jira status (set a Jira project in Jira Integration)');
         var colRows = allScopeCols().map(function (c) {
           var fixed = isFixedColKey(c[0]);
           return '<div class="su-row" data-key="' + esc(c[0]) + '">' + grip() +
@@ -13302,11 +13421,11 @@
       '<div class="m-head"><h2>Headway</h2><button class="p-close" data-m="x"><i data-lucide="x"></i></button></div>' +
       '<div class="m-body" style="font-size:12.5px;line-height:1.75;color:var(--ink-2)">' +
       '<b>Views</b> — Scoping (spreadsheet, resizable columns) and Planning (timeline), tabs up top<br>' +
-      '<b>Bars</b> — drag to move · edges resize · <span class="kbd">⌘drag</span> pushes dependents along · <span class="kbd">←</span><span class="kbd">→</span> nudge (<span class="kbd">⇧</span> = 1 week) · snap grids (features / stories) in View<br>' +
+      '<b>Bars</b> — drag to move · edges resize · <span class="kbd">⌘drag</span> pushes dependents along · drag a story bar up / down to move it to another feature (dates kept) · <span class="kbd">←</span><span class="kbd">→</span> nudge (<span class="kbd">⇧</span> = 1 week) · snap grids (features / stories) in View<br>' +
       '<b>Sizes in weeks</b> — XS 2d · S 1w · M 2w · L 4w · XL 8w; the risk buffer uses the same scale (panel), shown as one duration<br>' +
       '<b>Rows</b> — drag the left pane to reorder / move phase (auto-order can re-sort by start) · right-click for insert/delete · chips cycle on click<br>' +
       '<b>Links</b> — drag a bar’s edge circles onto another row (left = depends ON it, right = dependency FOR it; Esc cancels) · click an arrow, Delete removes · orange = critical path<br>' +
-      '<b>Timeline</b> — drag empty space to pan · <span class="kbd">⌘+</span> / <span class="kbd">⌘−</span> or <span class="kbd">⌘scroll</span> zoom · click a capacity cell to toggle a holiday week; single dates + sprint numbering (e.g. S1 = Sep 7) in Settings<br>' +
+      '<b>Timeline</b> — drag empty space to pan · <span class="kbd">⌥⌘+</span> / <span class="kbd">⌥⌘−</span> or <span class="kbd">⌘scroll</span> zoom · click a capacity cell to toggle a holiday week; single dates + sprint numbering (e.g. S1 = Sep 7) in Settings<br>' +
       '<b>Availability row</b> — people available per week (fractional when hours dip); flags weeks with too much concurrent work<br>' +
       '<b>Resources panel</b> — bottom, resizable/collapsible; hours per person per week (default = the project full-time week) — click a cell to type, drag to fill; drag the grip to reorder people<br>' +
       '<b>Auto</b> — dependency-ordered, capacity-aware schedule; locked items and those excluded from Auto stay put<br>' +
@@ -14486,6 +14605,19 @@
         aiActor = true;
         try { commit(label, mutate); } finally { aiActor = false; }
       },
+      // a write that is saved but never an undo step or a history entry
+      // (Jira statuses read back from Jira); label names it for the reader.
+      // It re-renders, so while a drag runs or text is being typed it is
+      // held (returns false, nothing written yet) and lands when the field
+      // is left or the drag ends; a later held write replaces it.
+      commitQuiet: function (label, mutate) {
+        if (readOnly || wz || !state) return false;
+        if (drag || fieldBusy()) { quietPending = { fn: mutate, title: state.meta.title }; return false; }
+        quietPending = null;
+        mutate(state);
+        afterChange();
+        return true;
+      },
       // Auto timeline for one phase (id or name), or every real phase when
       // none is given; returns the number of changes
       autoTimelineNow: function (phase) {
@@ -14495,6 +14627,8 @@
       },
       validation: function () { return validation || RM.validate(state); },
       userName: userName,
+      // this machine's key for per-document prefs (the Jira workstream filter)
+      docKey: function () { return docKind === 'bundle' && bundleDocId && activePlanId ? bundleDocId + '/' + activePlanId : 'local'; },
       ui: function () {
         var sel = selectedId ? RM.itemById(state, selectedId) : null;
         return {
@@ -14532,11 +14666,17 @@
         render();
         return true;
       },
+      // a feature or a story number (one pool): select it where it is
+      // visible, its feature expanded for a story, scrolled into view
       selectNum: function (num) {
-        var it = RM.itemByNum(state, num);
-        if (!it) return false;
+        var ref = RM.byNum(state, num);
+        if (!ref) return false;
         if (view !== 'planning' && view !== 'scoping') { view = 'planning'; saveLocal(); }
-        select(it.id, true);
+        if (ref.kind === 'feature') { select(ref.it.id, true); return true; }
+        expanded[ref.it.id] = true;
+        selectStory(ref.it.id, ref.st.id);
+        var row = rowsEl.querySelector('.row.story[data-story="' + ref.st.id + '"]') || rowsEl.querySelector('.row[data-id="' + ref.it.id + '"]');
+        if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' });
         return true;
       },
       openSettings: function () {
@@ -14571,6 +14711,11 @@
       cancelPortDrag();
       return;
     }
+    if (drag && (drag.kind === 'stbar' || drag.kind === 'strow') && e.key === 'Escape') {
+      e.preventDefault();
+      cancelStoryDrag();
+      return;
+    }
     if (e.key === 'Escape') {
       if (!popEl.hidden) { closePopover(); return; }
       if (!modalHost.hidden) { closeModal(); return; }
@@ -14598,6 +14743,15 @@
       if (e.shiftKey && window.HeadwayDesktop) saveAsProject(); else $('#btnSave').click();
       return;
     }
+    // ⌘+ / ⌘− / ⌘0 (Ctrl on other platforms, numpad too) zoom the whole
+    // desktop window, in any view and while typing (like ⌘S); a browser
+    // keeps its own page zoom. Never while a dialog is open.
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && window.__TAURI__ && window.HeadwayDesktop && modalHost.hidden) {
+      var aIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
+      var aOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
+      var aReset = e.key === '0' || e.code === 'Numpad0';
+      if (aIn || aOut || aReset) { e.preventDefault(); window.HeadwayDesktop.zoomStep(aIn ? 1 : aOut ? -1 : 0); return; }
+    }
     if (inField) return;
     var mod = e.metaKey || e.ctrlKey;
     // [ and ] fold the left pane / the right panel (never while typing — above)
@@ -14613,11 +14767,12 @@
       return;
     }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-    // ⌘+ / ⌘- (Ctrl on other platforms, numpad too) zoom the Planning
-    // timeline instead of the page; never while a dialog is open
-    if (mod && !e.altKey && view === 'planning' && modalHost.hidden) {
-      var zIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
-      var zOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
+    // ⌥⌘+ / ⌥⌘− zoom the timeline (Planning and Budgeting, as the menu) —
+    // with ⌥ held e.key is a symbol, so go by e.code. Never while a dialog
+    // is open. (Window zoom, ⌘+ / ⌘− / ⌘0, is handled above the field check.)
+    if (mod && e.altKey && (view === 'planning' || view === 'budget') && modalHost.hidden) {
+      var zIn = e.code === 'Equal' || e.code === 'NumpadAdd';
+      var zOut = e.code === 'Minus' || e.code === 'NumpadSubtract';
       if (zIn || zOut) { e.preventDefault(); zoomBy(zIn ? 1.2 : 1 / 1.2); return; }
     }
     if (mod && e.key.toLowerCase() === 'a' && (view === 'planning' || view === 'scoping')) {
@@ -15055,7 +15210,7 @@
         peerByItem: RM.clone(peerByItem), presenceOn: presenceOn,
         pendingHistory: pendingHistory.length, renderCount: renderCount, userId: readUser().id || null,
         flushing: flushing, planGone: planGone, detached: detached, deferred: deferredExternal.length,
-        weekPx: weekPx, view: view,
+        weekPx: weekPx, view: view, selectedId: selectedId, selStory: selStory, expanded: RM.clone(expanded),
         localAt: RM.clone(localAt), lastEnv: RM.clone(lastEnv) };
     },
     releaseNotesFor: releaseNotesFor,

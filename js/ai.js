@@ -14,6 +14,9 @@
  *  - claude.*: the `claude -p` stream-json protocol — user lines, event
  *    reduction, and the ```headway-tool fenced text protocol that stands in
  *    for function calling.
+ *  - copilot.*: the GitHub Copilot CLI (`copilot --output-format json`): one
+ *    process per turn, the prompt on stdin, the CLI's own tools switched off,
+ *    the same fenced text protocol for Headway's tools, sessions resumed by id.
  *  - md(text): light, escaped markdown for assistant replies.
  *
  * Browser glue (window.HeadwayAI): the Setup → Personal → AI assistant tab
@@ -52,7 +55,7 @@
   // model offers OpenAI's three when it reasons, none when it doesn't, and
   // every level while the gateway has not said
   AI.effortsFor = function (s) {
-    if (!s || s.provider === 'claude') return AI.EFFORTS.slice();
+    if (!s || AI.isCli(s)) return AI.EFFORTS.slice();
     var info = AI.modelInfo && AI.modelInfo[s.model];
     if (!info) return AI.EFFORTS.slice();
     return info.reasoning ? AI.GATEWAY_EFFORTS.slice() : [];
@@ -69,12 +72,25 @@
     return eff.some(function (e) { return e[0] === 'medium'; }) ? 'medium' : eff[0][0];
   };
   AI.CLAUDE_MODELS = [['sonnet', 'Sonnet'], ['opus', 'Opus'], ['fable', 'Fable'], ['haiku', 'Haiku']];
+  // Copilot CLI model ids ('auto' lets Copilot route); the field is free text,
+  // these are only suggestions — the plan decides what a user can pick
+  AI.COPILOT_MODELS = [['auto', 'Auto (Copilot picks)'], ['gpt-5', 'GPT-5'], ['gpt-5-mini', 'GPT-5 mini'], ['claude-sonnet-4.5', 'Claude Sonnet 4.5'], ['claude-opus-4.1', 'Claude Opus 4.1'], ['gemini-2.5-pro', 'Gemini 2.5 Pro']];
+  AI.PROVIDERS = ['litellm', 'claude', 'copilot'];
+  // the two CLI providers: desktop only, text-fence tools, a session id per chat
+  AI.isCli = function (s) { return !!s && (s.provider === 'claude' || s.provider === 'copilot'); };
+  // the model a provider runs with (for labels and the drawer select)
+  AI.modelOf = function (s) {
+    if (!s) return '';
+    if (s.provider === 'claude') return s.claudeModel;
+    if (s.provider === 'copilot') return s.copilotModel;
+    return s.model;
+  };
   AI.DEFAULTS = {
     provider: 'litellm', baseUrl: '', apiKey: '', model: '', headers: '',
-    claudeBin: '', claudeModel: 'sonnet', effort: 'medium'
+    claudeBin: '', claudeModel: 'sonnet', copilotBin: '', copilotModel: 'auto', effort: 'medium'
   };
   AI.MAX_ROUNDS = 12;         // tool-call rounds per user message
-  AI.FENCE = 'headway-tool';  // claude -p tool-call fence language
+  AI.FENCE = 'headway-tool';  // CLI providers' tool-call fence language
   AI.TEXT_FILE_MAX = 300 * 1024;
   AI.BIN_FILE_MAX = 12 * 1024 * 1024;
 
@@ -111,7 +127,7 @@
       var raw = JSON.parse(root.localStorage.getItem(AI.LOCAL_KEY) || '{}') || {};
       Object.keys(out).forEach(function (k) { if (raw[k] != null) out[k] = raw[k]; });
     } catch (e) { /* storage blocked */ }
-    if (out.provider !== 'claude') out.provider = 'litellm';
+    if (AI.PROVIDERS.indexOf(out.provider) === -1) out.provider = 'litellm';
     if (!AI.EFFORTS.some(function (e) { return e[0] === out.effort; })) out.effort = 'medium';
     return out;
   };
@@ -122,6 +138,10 @@
   AI.ready = function (s, desktop) {
     if (s.provider === 'claude') {
       if (!desktop) return { ok: false, why: 'The Claude subscription provider runs the Claude Code CLI, which only the desktop app can start. Pick the LiteLLM gateway here, or use the desktop app.' };
+      return { ok: true };
+    }
+    if (s.provider === 'copilot') {
+      if (!desktop) return { ok: false, why: 'The GitHub Copilot provider runs the Copilot CLI, which only the desktop app can start. Pick the LiteLLM gateway here, or use the desktop app.' };
       return { ok: true };
     }
     if (!String(s.baseUrl || '').trim()) return { ok: false, why: 'Set the gateway URL in AI settings.' };
@@ -351,6 +371,9 @@
       var st = JR.status(state);
       out.status = st.label; out.linked = st.linked; out.total = st.total;
     }
+    // a login tied to another site is not a connection for this project
+    var problem = JR && JR.loginProblem ? JR.loginProblem(state) : null;
+    if (problem) { out.connected = false; out.loginProblem = problem; }
     out.canSync = !!(out.connected && out.project);
     return out;
   }
@@ -442,6 +465,22 @@
       name: 'sync_jira',
       description: 'Sync the project with Jira Cloud (needs the Jira connection on this machine and a project key in Setup → Jira Integration; get_project summary shows jira.canSync). Creates issues for features (and stories, when that option is on) that have no Jira key, updates linked issues from Headway, adds "blocks" links for dependencies, and reads Done state back from Jira. Call with dryRun: true first to see what would change, and confirm with the user before applying. Adjust the mapping (epics, stories) through update_project on meta/jira, and issue types through meta/itemTypes.',
       parameters: { type: 'object', properties: { dryRun: { type: 'boolean', description: 'true = preview only' } } }
+    },
+    {
+      name: 'read_jira',
+      description: 'Read Jira Cloud directly (read-only; needs the desktop app and the Jira connection on this machine — no project mapping needed). Give exactly one of: jql (a search across every project this Jira login can see), keys (up to 20 issue keys) or issue (one key). Each issue comes back compact: key, summary, type, status and its category, priority, assignee, reporter, created, updated, duedate, labels, parent, epic, sprint and story points (when the site has those fields), links (type, direction, key, summary, status), subtasks, description as text, the last 5 comments (with comments), url, and headway ("#num title" when a Headway feature or story is linked to that key). A search returns count, isLast and nextPageToken — pass nextPageToken with the same jql for the next page. Jira errors (bad JQL, no permission) come back as { error }.',
+      parameters: {
+        type: 'object',
+        properties: {
+          jql: { type: 'string', description: 'JQL, e.g. project = HW AND sprint in openSprints() ORDER BY rank' },
+          keys: { type: 'array', items: { type: 'string' }, description: 'issue keys (at most 20)' },
+          issue: { type: 'string', description: 'one issue key' },
+          fields: { type: 'array', items: { type: 'string' }, description: 'extra Jira field ids to include (e.g. customfield_10050)' },
+          maxResults: { type: 'integer', description: 'search page size, default 25, max 50' },
+          comments: { type: 'boolean', description: 'include the last 5 comments (default true for keys / issue, false for jql)' },
+          nextPageToken: { type: 'string', description: 'from the previous page of the same jql' }
+        }
+      }
     },
     {
       name: 'navigate',
@@ -677,6 +716,7 @@
       }
       return did;
     }
+    if (name === 'read_jira') return readJira(A, args);
     if (!A.ai.hasDoc()) throw new Error('no project is open — ask the user to open or create one');
     var state = A.ai.state();
     if (name === 'get_project') {
@@ -772,12 +812,38 @@
     if (name === 'sync_jira') return syncJira(A, state, !!args.dryRun);
     throw new Error('tool "' + name + '" is not implemented');
   };
+  // -> Promise: read-only Jira search / issue reads (js/jira.js JR.readJira);
+  // works with no project open, and never commits
+  function readJira(A, args) {
+    var JR = root.HeadwayJira;
+    if (!JR || !JR.readJira) throw new Error('the Jira module is not loaded');
+    var state = A && A.ai && A.ai.hasDoc() ? A.ai.state() : null;
+    var creds = JR.credsFor(state);
+    if (creds.error) throw new Error(creds.error);
+    if (!creds.site || !creds.email || !creds.token) throw new Error('Jira is not connected on this machine — the user sets site, email and API token in Setup → Jira Integration');
+    if (!root.__TAURI__ && !JR.fetchImpl) throw new Error('reading Jira needs the desktop app — Jira Cloud blocks calls from a browser page');
+    var links = {};
+    if (state) {
+      (state.items || []).forEach(function (it) {
+        if (it.jiraKey) links[String(it.jiraKey).toUpperCase()] = '#' + it.num + ' ' + (it.feature || '');
+        (it.stories || []).forEach(function (st) {
+          if (st.jiraKey) links[String(st.jiraKey).toUpperCase()] = '#' + st.num + ' ' + (st.title || '');
+        });
+      });
+      Object.keys(state.epicJira || {}).forEach(function (e) {
+        var k = state.epicJira[e];
+        if (k && !links[String(k).toUpperCase()]) links[String(k).toUpperCase()] = 'epic ' + e;
+      });
+    }
+    return JR.readJira(JR.client(creds), args, { site: creds.site, links: links });
+  }
   // -> Promise: the Jira sync (preview or apply) through js/jira.js
   function syncJira(A, state, dryRun) {
     var JR = root.HeadwayJira;
     if (!JR) throw new Error('the Jira module is not loaded');
-    var creds = JR.loadCreds();
-    var cfg = JR.cfgOf(state, creds);
+    var creds = JR.credsFor(state);
+    if (creds.error) throw new Error(creds.error);
+    var cfg = JR.cfgFor(state);
     if (!creds.site || !creds.email || !creds.token) throw new Error('Jira is not connected on this machine — the user sets site, email and API token in Setup → Jira Integration');
     if (!cfg.project) throw new Error('no Jira project key is mapped — set it in Setup → Jira Integration (or update_project meta/jira/project)');
     var client = JR.client(creds);
@@ -785,9 +851,10 @@
     return look.then(function (info) {
       var plan = JR.plan(state, cfg, info);
       var preview = {
-        project: cfg.project, dryRun: dryRun, counts: plan.counts,
+        project: cfg.project, workstreams: cfg.workstreams || 'all', dryRun: dryRun, counts: plan.counts,
         create: { epics: plan.epics.map(function (e) { return e.name; }), features: plan.features.map(function (f) { return '#' + f.num + ' ' + f.title; }), stories: plan.stories.map(function (st) { return st.title; }) },
-        update: plan.updates.map(function (u) { return u.key + ' ' + u.title; }),
+        update: plan.updates.filter(function (u) { return u.changed; }).map(function (u) { return u.key + ' ' + u.title; }),
+        retype: plan.retypes.map(function (r) { return r.key + ' ' + r.title + ': ' + r.from + ' → ' + r.to; }),
         readBack: plan.pulls.map(function (pl) { return pl.key + ' ' + pl.title + ' → ' + (pl.done ? 'done' : 'not done') + ' (' + pl.status + ')'; }),
         missingInJira: plan.missing.map(function (x) { return x.key + ' ' + x.title; })
       };
@@ -795,21 +862,24 @@
       if (dryRun) return preview;
       if (plan.notes && plan.notes.length) preview.notes = plan.notes;
       if (plan.people && plan.people.unresolved.length) preview.peopleNotInJira = plan.people.unresolved;
-      if (plan.sprints) preview.sprints = { create: plan.sprints.create.map(function (sp) { return sp.name; }), place: plan.sprints.assign.length };
-      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign) { preview.nothingToSync = true; return preview; }
+      if (plan.sprints) preview.sprints = { create: plan.sprints.create.map(function (sp) { return sp.name; }), place: plan.sprints.assign.length, toBacklog: plan.sprints.backlog.length };
+      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.catchUp && !c.done && !c.retype) { preview.nothingToSync = true; return preview; }
       return JR.apply(plan, client).then(function (result) {
         A.ai.commit('jira sync', function (s) {
           JR.applyToState(s, plan, result, info);
           s.meta.jira = s.meta.jira || {};
           s.meta.jira.lastSync = new Date().toISOString();
           s.meta.jira.lastErrors = result.errors.length;
-          if (JR.fingerprint) s.meta.jira.syncedHash = JR.fingerprint(s);
+          if (JR.lastCountsOf) s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
+          if (JR.noteHeldRetypes) JR.noteHeldRetypes(s, plan, cfg, result);
+          JR.recordSynced(s, cfg);
         });
         var keys = {};
         plan.features.forEach(function (f) { if (f.key) keys['#' + f.num] = f.key; });
-        return { ok: true, project: cfg.project, created: result.created, updated: result.updated, linked: result.linked,
-          sprintsCreated: result.sprintsCreated || 0, placedInSprints: result.sprintAssigned || 0,
-          readBack: plan.pulls.length, newKeys: keys, errors: result.errors };
+        var after = JR.refreshAfterSync ? JR.refreshAfterSync(client, state.meta.title, A) : Promise.resolve();
+        return after.then(function () { return { ok: true, project: cfg.project, workstreams: cfg.workstreams || 'all', created: result.created, updated: result.updated, retyped: result.retyped || 0, linked: result.linked,
+          sprintsCreated: result.sprintsCreated || 0, placedInSprints: result.sprintAssigned || 0, movedToBacklog: result.backlogged || 0,
+          readBack: plan.pulls.length, newKeys: keys, errors: result.errors }; });
       });
     });
   }
@@ -852,6 +922,7 @@
     '- Check the validation counts a write returns; if it introduced errors, fix or explain them.',
     '- Refer to features as #num. Keep answers short and concrete; use lists sparingly. You may also answer general project-management and planning questions (estimation, sequencing, risk, scope negotiation, sprint planning) from your own knowledge.',
     '- Jira: when the summary says jira.canSync, sync_jira pushes features (and stories if enabled) to Jira Cloud and reads Done state back; preview with dryRun first and confirm before applying. Jira keys live on features/stories (jiraKey) and epics (epicJira); the mapping (project key, issue types, options) is meta/jira. The connection itself (site, email, token) is set by the user in Setup → Jira Integration.',
+    '- read_jira reads Jira directly (desktop, with the Jira connection; read-only, no confirmation needed): a JQL search across any project the user can see, or issues by key with description, links, subtasks and recent comments. Use it to answer questions about Jira or to compare Jira with the plan (the headway field names the linked feature or story).',
     '- You cannot open, save or export files, or change AI settings; tell the user how to do it in the UI instead.'
   ].join('\n');
 
@@ -1403,18 +1474,259 @@
     });
   };
 
+  // ------------------------------------------------------------ copilot -p
+  // GitHub Copilot CLI in non-interactive mode. Unlike claude -p it has no
+  // persistent stdin protocol: every turn is one process, the prompt arrives on
+  // stdin (no command-line length limit, nothing through cmd.exe), events come
+  // back as JSONL and the process exits. The system prompt rides on the first
+  // turn only; `--session-id` / `--resume` keep the conversation on the CLI side.
+  // Copilot's own tools (shell, file edits, …) are switched off: the model gets
+  // Headway's tools through the same ```headway-tool fences as claude -p.
+  var copilot = AI.copilot = {};
+  copilot.args = function (s, session, fresh) {
+    var a = ['-s', '--output-format', 'json', '--stream', 'on',
+      '--available-tools', 'none', '--no-ask-user', '--no-custom-instructions', '--disable-builtin-mcps',
+      '--disallow-temp-dir', '--no-auto-update', '--log-level', 'none'];
+    if (s.copilotModel) a.push('--model', s.copilotModel);
+    if (s.effort) a.push('--reasoning-effort', s.effort);
+    if (session) a.push(fresh ? '--session-id' : '--resume', session);
+    return a;
+  };
+  // RFC 4122 v4 — the CLI stores the session under this id, so the next turn can resume it
+  copilot.uuid = function () {
+    var b = new Array(16);
+    var c = root.crypto && root.crypto.getRandomValues ? root.crypto.getRandomValues(new Uint8Array(16)) : null;
+    for (var i = 0; i < 16; i++) b[i] = c ? c[i] : Math.floor(Math.random() * 256);
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    var h = b.map(function (x) { return (x < 16 ? '0' : '') + x.toString(16); }).join('');
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  };
+  // the text written to stdin for one turn
+  copilot.promptText = function (m, system, first) {
+    var parts = [];
+    if (first && system) parts.push(system, '', '---', '');
+    if (m.role === 'tool') {
+      parts.push('Tool results:\n```json\n' + JSON.stringify((m.results || []).map(function (r) { return { name: r.name, result: r.content }; })) + '\n```\nContinue.');
+    } else {
+      if (m.text) parts.push(m.text);
+      (m.files || []).forEach(function (f) {
+        if (f.kind === 'text' && f.data) parts.push('--- file: ' + f.name + ' ---\n' + f.data + '\n--- end of ' + f.name + ' ---');
+        else parts.push('[attachment ' + f.name + ' — ' + (f.kind === 'text' ? 'content not available' : 'images and PDFs are not sent to the Copilot CLI; paste the text instead') + ']');
+      });
+      if (!parts.length) parts.push('(empty)');
+    }
+    return parts.join('\n');
+  };
+  // reduce JSONL stdout into a turn: { session, text, finalText, done, error }
+  copilot.reducer = function (onEvent) {
+    var st = { session: null, text: '', finalText: null, done: false, error: null, failure: null };
+    function msgOf(d) {
+      if (!d) return '';
+      if (typeof d === 'string') return d;
+      return d.message || d.error || (d.data && (d.data.message || d.data.error)) || '';
+    }
+    return {
+      state: st,
+      push: function (line) {
+        var ev = null;
+        try { ev = JSON.parse(line); } catch (e) { return; }
+        if (!ev || typeof ev !== 'object') return;
+        var d = isObj(ev.data) ? ev.data : {};
+        if (ev.type === 'assistant.message_delta') {
+          if (d.deltaContent) { st.text += d.deltaContent; if (onEvent) onEvent({ type: 'text', delta: d.deltaContent }); }
+        } else if (ev.type === 'assistant.message') {
+          // the full message is authoritative for text
+          if (typeof d.content === 'string') st.finalText = (st.finalText || '') + d.content;
+          if (d.model && onEvent) onEvent({ type: 'meta', model: d.model });
+        } else if (ev.type === 'model.call_failure') {
+          st.failure = msgOf(d) || JSON.stringify(d).slice(0, 300);
+        } else if (ev.type === 'error' || ev.type === 'session.error') {
+          st.error = msgOf(ev) || msgOf(d) || 'Copilot returned an error';
+        } else if (ev.type === 'result') {
+          st.done = true;
+          if (ev.sessionId) st.session = ev.sessionId;
+          if (ev.exitCode) st.error = st.error || st.failure || ('Copilot exited with code ' + ev.exitCode);
+          else if (!st.text && !st.finalText && st.failure) st.error = st.failure;
+        }
+      }
+    };
+  };
+  var copilotProc = null; // the turn's process handle
+  copilot.proc = function () { return copilotProc; };
+  copilot.stop = function () {
+    if (copilotProc && copilotProc.alive) { try { copilotProc.kill(); } catch (e) { /* gone */ } }
+    copilotProc = null;
+  };
+  function copilotBridge() { return root.HeadwayDesktop && root.HeadwayDesktop.copilot; }
+  // -> Promise<{ text, thinking, toolCalls, session }>
+  copilot.run = function (opts) {
+    var s = opts.settings;
+    var bridge = copilotBridge();
+    if (!bridge) return Promise.reject(new Error('The GitHub Copilot provider needs the desktop app.'));
+    var lastMsg = opts.conv[opts.conv.length - 1];
+    if (!lastMsg) return Promise.reject(new Error('nothing to send'));
+    var fresh = !opts.session;
+    var session = opts.session || copilot.uuid();
+    return bridge.path(s.copilotBin).then(function (bin) {
+      if (!bin) throw new Error('GitHub Copilot CLI is not installed (or the path in AI settings is wrong). Install it with `npm install -g @github/copilot`, run `copilot login` once, then try again.');
+      var red = copilot.reducer(opts.onEvent);
+      var stderr = [];
+      return new Promise(function (resolve, reject) {
+        var settled = false, handle = null;
+        function finish(exited) {
+          if (settled) return;
+          var st = red.state;
+          if (!st.done && !exited) return;
+          settled = true;
+          if (handle === copilotProc) copilotProc = null;
+          if (st.error) { reject(new Error(st.error)); return; }
+          if (!st.done) {
+            var why = stderr.filter(Boolean).slice(-3).join(' ');
+            reject(new Error(why ? 'Copilot exited: ' + why : 'Copilot exited before finishing'));
+            return;
+          }
+          var parsed = claude.parseFences(st.finalText || st.text || '');
+          resolve({ text: parsed.text, thinking: '', thinkingBlocks: [], toolCalls: parsed.calls, session: st.session || session });
+        }
+        bridge.spawn(bin, copilot.args(s, session, fresh), function (kind, line) {
+          if (kind === 'out') { red.push(line); if (red.state.done) finish(); }
+          else if (kind === 'err') { stderr.push(line); if (stderr.length > 40) stderr.shift(); }
+          else if (kind === 'exit') finish(true);
+        }).then(function (h) {
+          handle = h; copilotProc = h;
+          if (opts.signal) opts.signal.addEventListener('abort', function () {
+            if (settled) return;
+            settled = true; copilot.stop(); reject(new Error('stopped'));
+          });
+          // the whole prompt on stdin, then EOF: the CLI answers and exits
+          return h.write(copilot.promptText(lastMsg, opts.system, fresh)).then(function () { return h.end ? h.end() : null; });
+        }).catch(function (err) {
+          if (settled) return;
+          settled = true;
+          reject(new Error('could not start Copilot: ' + (err && err.message || err)));
+        });
+      });
+    }).catch(function (err) {
+      // a dead resume target: retry once with a fresh session
+      if (opts.session && /resume|session|not found/i.test(err.message || '') && !opts._retried) {
+        return copilot.run(Object.assign({}, opts, { session: null, _retried: true }));
+      }
+      throw err;
+    });
+  };
+
   // ------------------------------------------------------------ files
+  AI.SHEET_MIMES = ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.ms-excel.sheet.macroenabled.12'];
   function kindOf(file) {
-    var t = String(file.type || '');
+    var t = String(file.type || '').toLowerCase(), n = String(file.name || '');
     if (/^image\/(png|jpeg|gif|webp)$/.test(t)) return 'image';
-    if (t === 'application/pdf' || /\.pdf$/i.test(file.name)) return 'pdf';
+    if (t === 'application/pdf' || /\.pdf$/i.test(n)) return 'pdf';
+    // by extension only: Windows labels .csv files application/vnd.ms-excel too
+    if (/\.xls$/i.test(n)) return 'xls';
+    if (/\.xls[xm]$/i.test(n) || AI.SHEET_MIMES.indexOf(t) !== -1) return 'sheet';
     return 'text';
   }
-  // File -> Promise<{ name, type, kind, size, data }>
+  AI.isSheetName = function (name) { return /\.xls[xm]$/i.test(String(name || '')); };
+
+  // ---- Excel workbooks -> text: every visible sheet as CSV of display values
+  function excelRef() {
+    var E = root.ExcelJS;
+    if (!E && typeof require !== 'undefined') { try { E = require('exceljs'); } catch (e) { E = null; } }
+    if (!E) throw new Error('ExcelJS is not loaded');
+    return E;
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function sheetDate(d) {
+    if (isNaN(d.getTime())) return '';
+    var day = d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
+    if (!d.getUTCHours() && !d.getUTCMinutes() && !d.getUTCSeconds()) return day;
+    return day + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + (d.getUTCSeconds() ? ':' + pad2(d.getUTCSeconds()) : '');
+  }
+  // a cell value as the text a reader sees (no number formats applied)
+  function sheetValue(v) {
+    if (v == null) return '';
+    if (v instanceof Date) return sheetDate(v);
+    if (typeof v === 'number') return isFinite(v) ? String(+v.toPrecision(15)) : '';
+    if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+    if (typeof v !== 'object') return String(v);
+    if (Array.isArray(v.richText)) return v.richText.map(function (r) { return r.text || ''; }).join('');
+    if ('formula' in v || 'sharedFormula' in v || 'result' in v) return sheetValue(v.result);
+    if (v.error) return String(v.error);
+    if (v.text != null) return sheetValue(v.text); // hyperlink: its text
+    if (v.hyperlink) return String(v.hyperlink);
+    return '';
+  }
+  function csvCell(s) { return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+  // ArrayBuffer -> Promise<text>; limit = the most characters to return
+  AI.sheetText = function (buf, name, limit) {
+    var ExcelJS = excelRef();
+    var wb = new ExcelJS.Workbook();
+    limit = limit || AI.TEXT_FILE_MAX;
+    return Promise.resolve().then(function () { return wb.xlsx.load(buf); }).then(function () {
+      var sheets = [];
+      wb.eachSheet(function (ws) {
+        if (ws.state === 'hidden' || ws.state === 'veryHidden' || ws.name === '_RoadmapTool') return;
+        var rows = [], maxCol = 0;
+        ws.eachRow({ includeEmpty: false }, function (row, r) {
+          var cells = [];
+          row.eachCell({ includeEmpty: false }, function (cell, c) {
+            // a merged range keeps its value in the top-left cell only
+            if (cell.type === ExcelJS.ValueType.Merge) return;
+            var s = sheetValue(cell.value);
+            if (s !== '') { cells[c] = s; if (c > maxCol) maxCol = c; }
+          });
+          if (cells.length) rows[r] = cells;
+        });
+        var lines = [];
+        for (var r = 1; r < rows.length; r++) {
+          var cells = rows[r] || [], out = [];
+          for (var c = 1; c <= maxCol; c++) out.push(csvCell(cells[c] || ''));
+          lines.push(out.join(','));
+        }
+        sheets.push({ name: ws.name, cols: maxCol, lines: lines });
+      });
+      var text = '';
+      for (var i = 0; i < sheets.length; i++) {
+        var sh = sheets[i];
+        var head = (i ? '\n\n' : '') + '## Sheet: ' + sh.name + ' (' + sh.lines.length + ' rows × ' + sh.cols + ' cols)';
+        if (text.length + head.length > limit) return text + '\n' + truncLine(0, sh, sheets.slice(i + 1));
+        text += head;
+        for (var j = 0; j < sh.lines.length; j++) {
+          if (text.length + 1 + sh.lines[j].length > limit) return text + '\n' + truncLine(j, sh, sheets.slice(i + 1));
+          text += '\n' + sh.lines[j];
+        }
+      }
+      return text;
+    }, function () {
+      throw new Error(name + ' could not be read as an Excel workbook');
+    });
+  };
+  function truncLine(shown, sh, rest) {
+    return '[truncated: showed ' + shown + ' of ' + sh.lines.length + ' rows in sheet ' + sh.name + '; remaining sheets: ' +
+      (rest.length ? rest.map(function (x) { return x.name; }).join(', ') : 'none') + ']';
+  }
+  function readBuffer(file) {
+    if (typeof file.arrayBuffer === 'function') return file.arrayBuffer();
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onerror = function () { reject(new Error('could not read ' + file.name)); };
+      r.onload = function () { resolve(r.result); };
+      r.readAsArrayBuffer(file);
+    });
+  }
+
+  // File -> Promise<{ name, type, kind, size, data }>; a workbook arrives as
+  // kind 'text' (CSV per sheet, sheet: true) so every provider reads it
   AI.readFile = function (file) {
     var kind = kindOf(file);
+    if (kind === 'xls') return Promise.reject(new Error(file.name + ' is an old .xls file; save it as .xlsx'));
     var max = kind === 'text' ? AI.TEXT_FILE_MAX : AI.BIN_FILE_MAX;
     if (file.size > max) return Promise.reject(new Error(file.name + ' is too large (' + Math.round(file.size / 1024) + ' KB; limit ' + Math.round(max / 1024) + ' KB)'));
+    if (kind === 'sheet') {
+      return readBuffer(file).then(function (buf) { return AI.sheetText(buf, file.name, AI.TEXT_FILE_MAX); }).then(function (txt) {
+        return { name: file.name, type: 'text/csv', kind: 'text', sheet: true, size: file.size, data: txt };
+      });
+    }
     return new Promise(function (resolve, reject) {
       var r = new FileReader();
       r.onerror = function () { reject(new Error('could not read ' + file.name)); };
@@ -1422,7 +1734,7 @@
         var out = { name: file.name, type: file.type || (kind === 'pdf' ? 'application/pdf' : 'text/plain'), kind: kind, size: file.size };
         if (kind === 'text') {
           var txt = String(r.result || '');
-          if (/[\x00-\x08\x0E-\x1F]/.test(txt.slice(0, 2000))) { reject(new Error(file.name + ' is not a text, image or PDF file')); return; }
+          if (/[\x00-\x08\x0E-\x1F]/.test(txt.slice(0, 2000))) { reject(new Error(file.name + ' is not a text, image, PDF or Excel file')); return; }
           out.data = txt;
         } else out.data = String(r.result || '').replace(/^data:[^,]*,/, '');
         resolve(out);
@@ -1434,7 +1746,8 @@
   // ------------------------------------------------------------ conversation + agent loop
   var conv = [];          // [{ role: 'user', text, files, t } | { role: 'assistant', text, thinking, toolCalls, toolResults, error, streaming } | { role: 'tool', results }]
   var running = null;     // { controller }
-  var claudeSession = null;
+  var claudeSession = null;          // the CLI session id (claude -p or copilot) of this chat
+  var claudeSessionProvider = null;  // which provider minted it
   var unread = false;
   var listeners = [];
   AI.conversation = function () { return conv; };
@@ -1452,20 +1765,22 @@
         delete c.streaming;
         return c;
       });
-      root.localStorage.setItem(AI.CHAT_KEY, JSON.stringify({ conv: slim.slice(-80), session: claudeSession, provider: AI.loadSettings().provider }));
+      root.localStorage.setItem(AI.CHAT_KEY, JSON.stringify({ conv: slim.slice(-80), session: claudeSession, sessionProvider: claudeSessionProvider, provider: AI.loadSettings().provider }));
     } catch (e) { /* storage optional */ }
   }
   function restoreConv() {
     try {
       var raw = JSON.parse(root.localStorage.getItem(AI.CHAT_KEY) || 'null');
-      if (raw && Array.isArray(raw.conv)) { conv = raw.conv; claudeSession = raw.session || null; }
+      if (raw && Array.isArray(raw.conv)) { conv = raw.conv; claudeSession = raw.session || null; claudeSessionProvider = raw.sessionProvider || (raw.session ? raw.provider || null : null); }
     } catch (e) { conv = []; }
   }
   AI.newChat = function () {
     if (running) AI.stop();
     claude.stop();
+    copilot.stop();
     conv = [];
     claudeSession = null;
+    claudeSessionProvider = null;
     unread = false;
     persistConv();
     emit('conv');
@@ -1500,10 +1815,10 @@
   function runTurns(s, round) {
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : { signal: null, abort: function () {} };
     running = { controller: controller };
-    var asst = { role: 'assistant', text: '', thinking: '', toolCalls: [], streaming: true, t: Date.now(), provider: s.provider, model: s.provider === 'claude' ? s.claudeModel : s.model };
+    var asst = { role: 'assistant', text: '', thinking: '', toolCalls: [], streaming: true, t: Date.now(), provider: s.provider, model: AI.modelOf(s) };
     conv.push(asst);
     emit('conv');
-    var textTools = s.provider === 'claude';
+    var textTools = AI.isCli(s);
     var ctx = ctxNow();
     ctx.textTools = textTools;
     var system = AI.systemPrompt(ctx);
@@ -1513,15 +1828,17 @@
       else if (ev.type === 'meta' && ev.model) asst.model = ev.model;
       emit('stream');
     };
-    var provider = s.provider === 'claude' ? claude : openai;
+    var provider = s.provider === 'claude' ? claude : s.provider === 'copilot' ? copilot : openai;
     var history = conv.slice(0, -1);
+    // a session id only resumes on the provider that minted it
+    if (claudeSession && claudeSessionProvider && claudeSessionProvider !== s.provider) { claudeSession = null; claudeSessionProvider = null; }
     return provider.run({ settings: s, system: system, conv: history, signal: controller.signal, session: claudeSession, onEvent: onEvent })
       .then(function (res) {
         asst.text = res.text != null ? res.text : asst.text;
         asst.thinking = res.thinking || asst.thinking;
         asst.thinkingBlocks = res.thinkingBlocks || [];
         asst.toolCalls = res.toolCalls || [];
-        if (res.session) claudeSession = res.session;
+        if (res.session) { claudeSession = res.session; claudeSessionProvider = s.provider; }
         asst.streaming = false;
         if (!asst.toolCalls.length) return finish();
         if (round >= AI.MAX_ROUNDS) { asst.error = 'Stopped after ' + AI.MAX_ROUNDS + ' tool rounds.'; return finish(); }
@@ -1571,7 +1888,8 @@
     }
     var provSeg = '<div class="seg" id="aiProvSeg">' +
       '<button data-aiprov="litellm"' + (s.provider === 'litellm' ? ' class="on"' : '') + '>LiteLLM gateway</button>' +
-      '<button data-aiprov="claude"' + (s.provider === 'claude' ? ' class="on"' : '') + '>Claude subscription</button></div>';
+      '<button data-aiprov="claude"' + (s.provider === 'claude' ? ' class="on"' : '') + '>Claude subscription</button>' +
+      '<button data-aiprov="copilot"' + (s.provider === 'copilot' ? ' class="on"' : '') + '>GitHub Copilot</button></div>';
     var litellm =
       '<div id="aiLitellm"' + (s.provider === 'litellm' ? '' : ' hidden') + '>' +
       '<div class="m-sec"><label>Gateway URL</label>' + inp('aiBase', s.baseUrl, 'https://litellm.example.com') +
@@ -1596,9 +1914,20 @@
       '<div class="m-hint">Uses <code>claude -p</code>, billed to your Claude plan. Leave the path blank to find the CLI automatically.</div>' +
       '<div class="p-row" style="margin-top:8px"><button id="aiClaudeCheck" class="fixed"' + (desktop ? '' : ' disabled') + '>Check</button><span id="aiClaudeOut" class="m-hint" style="margin:0 0 0 10px"></span></div>' +
       '</div>';
+    var copilotUi =
+      '<div id="aiCopilot"' + (s.provider === 'copilot' ? '' : ' hidden') + '>' +
+      (desktop ? '' : '<div class="m-hint" style="margin-bottom:12px">This provider runs the GitHub Copilot CLI on your machine, so it only works in the desktop app. In the browser, use a LiteLLM gateway.</div>') +
+      '<div class="p-grid2">' +
+      '<div class="m-sec"><label>Model</label>' + inp('aiCopilotModel', s.copilotModel, 'auto', 'text', ' list="aiCopilotModelList"') +
+      '<datalist id="aiCopilotModelList">' + AI.COPILOT_MODELS.map(function (m) { return '<option value="' + m[0] + '">' + esc(m[1]) + '</option>'; }).join('') + '</datalist></div>' +
+      '<div class="m-sec"><label>Copilot CLI path</label>' + inp('aiCopilotBin', s.copilotBin, 'auto-detect') + '</div>' +
+      '</div>' +
+      '<div class="m-hint">Uses <code>copilot</code> in non-interactive mode, billed to your GitHub Copilot plan (premium requests). Install with <code>npm install -g @github/copilot</code> and sign in once with <code>copilot login</code>. Model ids are the ones <code>/model</code> lists in the CLI; <code>auto</code> lets Copilot pick. Copilot’s own shell and file tools stay off — it edits the roadmap only through Headway’s tools.</div>' +
+      '<div class="p-row" style="margin-top:8px"><button id="aiCopilotCheck" class="fixed"' + (desktop ? '' : ' disabled') + '>Check</button><span id="aiCopilotOut" class="m-hint" style="margin:0 0 0 10px"></span></div>' +
+      '</div>';
     return '<h2>Provider</h2>' +
       '<div class="m-sec">' + provSeg + '</div>' +
-      litellm + claudeUi +
+      litellm + claudeUi + copilotUi +
       '<div class="m-hint" style="margin-top:22px">Stored on this machine only. The assistant can read and edit the open project and your preferences; every edit is undoable and shows in Version history as “you · AI”.</div>' +
       '<div class="p-row" style="margin-top:12px"><button id="aiOpen" class="primary fixed">Open assistant</button></div>';
   };
@@ -1617,6 +1946,7 @@
         host.querySelectorAll('[data-aiprov]').forEach(function (b) { b.classList.toggle('on', b === pb); });
         $('#aiLitellm').hidden = pb.dataset.aiprov !== 'litellm';
         $('#aiClaude').hidden = pb.dataset.aiprov !== 'claude';
+        $('#aiCopilot').hidden = pb.dataset.aiprov !== 'copilot';
       }
     });
     $('#aiBase').addEventListener('change', function () { save({ baseUrl: $('#aiBase').value.trim() }); });
@@ -1625,6 +1955,18 @@
     $('#aiHeaders').addEventListener('change', function () { save({ headers: $('#aiHeaders').value }); });
     $('#aiClaudeModel').addEventListener('change', function () { save({ claudeModel: $('#aiClaudeModel').value }); });
     $('#aiClaudeBin').addEventListener('change', function () { save({ claudeBin: $('#aiClaudeBin').value.trim() }); });
+    $('#aiCopilotModel').addEventListener('change', function () { save({ copilotModel: $('#aiCopilotModel').value.trim() || 'auto' }); });
+    $('#aiCopilotBin').addEventListener('change', function () { save({ copilotBin: $('#aiCopilotBin').value.trim() }); });
+    $('#aiCopilotCheck').addEventListener('click', function () {
+      var out = $('#aiCopilotOut');
+      var bridge = copilotBridge();
+      if (!bridge) { out.textContent = 'Desktop app only'; return; }
+      save({ copilotBin: $('#aiCopilotBin').value.trim() });
+      out.textContent = 'Looking…';
+      bridge.path(AI.loadSettings().copilotBin).then(function (p) {
+        out.textContent = p ? 'Found ' + p : 'Not found — install the Copilot CLI or set the path';
+      }, function (err) { out.textContent = 'Failed: ' + err.message; });
+    });
     $('#aiModels').addEventListener('click', function () {
       save({ baseUrl: $('#aiBase').value.trim(), apiKey: $('#aiKey').value.trim(), headers: $('#aiHeaders').value });
       var s = AI.loadSettings();
@@ -1684,12 +2026,15 @@
       if (jc.nothingToSync) return 'Jira already in sync';
       return 'Synced Jira · ' + jc.created + ' created, ' + jc.updated + ' updated' + (jc.errors && jc.errors.length ? ', ' + jc.errors.length + ' problem(s)' : '');
     }
+    if (r.name === 'read_jira') return 'Read Jira · ' + (a.jql ? a.jql : Array.isArray(a.keys) ? a.keys.join(', ') : (a.issue || ''));
     if (r.name === 'navigate') return 'Showed ' + (a.view ? a.view : '') + (a.num != null ? ' #' + a.num : '');
     return r.name;
   }
   function isWrite(name) { return /^(add_items|update_items|update_project|set_preference|sync_jira)$/.test(name); }
+  AI.toolTitle = toolTitle;
+  AI.isWrite = isWrite;
   function attachChip(f, i, removable) {
-    var ico = f.kind === 'image' ? 'image' : f.kind === 'pdf' ? 'file-text' : 'file';
+    var ico = f.kind === 'image' ? 'image' : f.kind === 'pdf' ? 'file-text' : (f.sheet || AI.isSheetName(f.name)) ? 'sheet' : 'file';
     return '<span class="ai-file" title="' + esc(f.name) + (f.size ? ' · ' + Math.round(f.size / 1024) + ' KB' : '') + '"><i data-lucide="' + ico + '"></i>' + esc(f.name) +
       (removable ? '<button data-airm="' + i + '" title="Remove"><i data-lucide="x"></i></button>' : '') + '</span>';
   }
@@ -1723,6 +2068,10 @@
     var modelOpts = '';
     if (s.provider === 'claude') {
       modelOpts = AI.CLAUDE_MODELS.map(function (m) { return '<option value="' + m[0] + '"' + (s.claudeModel === m[0] ? ' selected' : '') + '>' + m[1] + '</option>'; }).join('');
+    } else if (s.provider === 'copilot') {
+      var cm = AI.COPILOT_MODELS.slice();
+      if (s.copilotModel && !cm.some(function (m) { return m[0] === s.copilotModel; })) cm.unshift([s.copilotModel, s.copilotModel]);
+      modelOpts = cm.map(function (m) { return '<option value="' + esc(m[0]) + '"' + (s.copilotModel === m[0] ? ' selected' : '') + '>' + esc(m[1]) + '</option>'; }).join('');
     } else {
       // the cache belongs to one base URL: ignore it when the endpoint changed
       var ids = (AI.modelCache && AI.modelCacheBase === s.baseUrl ? AI.modelCache : []).slice();
@@ -1730,7 +2079,7 @@
       modelOpts = ids.length ? ids.map(function (id) { return '<option value="' + esc(id) + '"' + (s.model === id ? ' selected' : '') + '>' + esc(AI.shortModel(id)) + '</option>'; }).join('') : '<option value="">No model</option>';
     }
     var efforts = AI.effortsFor(s);
-    var curModel = s.provider === 'claude' ? s.claudeModel : s.model;
+    var curModel = AI.modelOf(s);
     var effortSel = efforts.length
       ? '<select id="aiEffortSel" title="Effort">' + efforts.map(function (e) { return '<option value="' + e[0] + '"' + (s.effort === e[0] ? ' selected' : '') + '>' + e[1] + '</option>'; }).join('') + '</select>'
       : '';
@@ -1749,7 +2098,7 @@
       '<button id="aiAttach" class="ai-ib" title="Attach files"><i data-lucide="paperclip"></i></button>' +
       '<select id="aiModelSel" title="' + esc(curModel || 'Model') + '">' + modelOpts + '</select>' +
       effortSel +
-      '<input type="file" id="aiFile" multiple hidden accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/*,.md,.csv,.json,.txt">' +
+      '<input type="file" id="aiFile" multiple hidden accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/*,.md,.csv,.json,.txt,.xlsx,.xlsm,.xls,' + AI.SHEET_MIMES.join(',') + '">' +
       '<span class="ai-hint" id="aiHint"></span>' +
       '<button id="aiSend" class="primary" title="Send  ↵"><i data-lucide="arrow-up"></i></button>' +
       '<button id="aiStop" class="danger" title="Stop" hidden><i data-lucide="square"></i></button>' +
@@ -1847,7 +2196,7 @@
     });
     d.querySelector('#aiModelSel').addEventListener('change', function (e) {
       var s = AI.loadSettings();
-      if (s.provider === 'claude') s.claudeModel = e.target.value; else s.model = e.target.value;
+      if (s.provider === 'claude') s.claudeModel = e.target.value; else if (s.provider === 'copilot') s.copilotModel = e.target.value; else s.model = e.target.value;
       // the effort list follows the model: keep a still-valid pick, else fall back
       s.effort = AI.pickEffort(s);
       AI.saveSettings(s);
@@ -1875,7 +2224,7 @@
       var rm = e.target.closest('[data-airm]');
       if (rm) { pending.splice(+rm.dataset.airm, 1); renderPending(); return; }
       var ref = e.target.closest('.ai-ref');
-      if (ref) { e.preventDefault(); if (!app().ai.selectNum(+ref.dataset.num)) app().toast('No feature #' + ref.dataset.num, 'err'); return; }
+      if (ref) { e.preventDefault(); if (!app().ai.selectNum(+ref.dataset.num)) app().toast('No item #' + ref.dataset.num, 'err'); return; }
       if (e.target.id === 'aiGoSettings') { e.preventDefault(); app().ai.openSettings(); }
     });
     // resize from the left edge

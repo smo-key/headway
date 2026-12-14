@@ -1083,6 +1083,10 @@ body:not([data-view="scoping"]) .row.story:not(.selected):not(.flagged):hover .r
   z-index: 30; pointer-events: none;
 }
 .row.drag-row-ghost { opacity: .45; }
+/* a story dropped on a collapsed feature's row joins it as its last story */
+.row.item.drop-into > .row-left,
+.row.item.drop-into > .row-lane { box-shadow: inset 0 2px 0 var(--blue), inset 0 -2px 0 var(--blue); }
+.row.item.drop-into > .row-left { background-color: var(--blue-soft); }
 
 /* ------------------------------------------------------------- panel */
 #panel {
@@ -1441,13 +1445,6 @@ table.roster .rm { width: 30px; }
 .avstack { display: inline-flex; align-items: center; flex: 0 0 auto; margin-right: 2px; }
 .avstack .avatar { margin-left: -5px; box-shadow: 0 0 0 1.5px var(--surface); }
 .avstack .avatar:first-child { margin-left: 0; }
-/* presence: who else is on this row right now — the sm avatar with a ring
-   (surface gap + accent) so it reads "here now", not "assigned" */
-.r-presence { display: inline-flex; align-items: center; flex: 0 0 auto; margin-right: 4px; }
-.r-presence:empty { display: none; }
-.r-presence .avatar { margin-left: -4px; box-shadow: 0 0 0 1.5px var(--surface), 0 0 0 3px var(--blue); }
-.r-presence .avatar:first-child { margin-left: 0; }
-.avatar.presence.more { background: var(--blue-soft); color: var(--blue); }
 .asg-chip .avatar { margin-right: 3px; }
 .bu-nm .avatar { margin-right: 6px; vertical-align: -5px; }
 
@@ -3226,6 +3223,27 @@ body[data-view="planning"] #rows .r-ws-col { width: var(--pl-w-ws, 96px); flex: 
 body[data-view="planning"] #rows .r-epic-col { width: var(--pl-w-epic, 96px); flex: 0 0 var(--pl-w-epic, 96px); }
 body[data-view="planning"] #rows .r-date-col { width: var(--pl-w-start, 62px); flex: 0 0 var(--pl-w-start, 62px); }
 body[data-view="planning"] #rows .r-date-col.dl-chip { width: var(--pl-w-deadline, 62px); flex: 0 0 var(--pl-w-deadline, 62px); }
+body[data-view="planning"] #rows .r-jkey { width: var(--pl-w-jkey, 64px); flex: 0 0 var(--pl-w-jkey, 64px); }
+body[data-view="planning"] #rows .r-jstat { width: var(--pl-w-jstat, 84px); flex: 0 0 var(--pl-w-jstat, 84px); }
+
+/* ------------------------------------------------ Jira status (read-only) */
+/* the linked issue's status as Jira has it: To Do gray, In Progress blue,
+   Done green. Never clickable — Jira owns it. */
+.jira-pill {
+  display: inline-block; max-width: 100%; box-sizing: border-box;
+  font-size: 10px; font-weight: 600; line-height: 14px;
+  padding: 0 6px; border: 1px solid var(--line-2); border-radius: 4px;
+  color: var(--ink-2); background: var(--card);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  vertical-align: middle; cursor: default; user-select: none;
+}
+.jira-pill.jp-prog { color: var(--blue); background: var(--blue-soft); border-color: var(--blue-line); }
+.jira-pill.jp-done { color: var(--ok); border-color: currentColor; }
+.r-jkey, .r-jstat { display: inline-flex; align-items: center; min-width: 0; padding: 0 3px; overflow: hidden; }
+.r-jkey { font-family: var(--mono); font-size: 10px; color: var(--ink-3); white-space: nowrap; text-overflow: ellipsis; }
+.p-jira { display: flex; align-items: center; gap: 8px; }
+.p-jira input { flex: 1; min-width: 0; }
+.p-jira .jira-pill { flex: 0 1 auto; }
 
 /* ------------------------------------------------------- budget column resize */
 .hl-cols i[data-bucol] { position: relative; }
@@ -3424,6 +3442,11 @@ body[data-view="history"] #panelPeek { display: none; }
 .jr-plan li { margin: 3px 0; }
 .jr-list { max-height: 160px; overflow: auto; font-size: 12px; color: var(--ink-2); }
 .jr-list div { padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jr-ws { margin-bottom: 12px; }
+.jr-ws-list { display: flex; flex-wrap: wrap; gap: 4px 16px; max-height: 120px; overflow: auto; font-size: 13px; }
+.jr-ws-list label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.jr-ws-list input { margin: 0; accent-color: var(--blue); }
+.jr-ws-list label:has(input:disabled) { color: var(--ink-3); cursor: default; }
 
 /* topbar Jira sync status: icon + a dot that reads off / never / dirty / clean / error */
 #btnJira { position: relative; }
@@ -3697,3 +3720,6 @@ body.wizard-open #docTitle { pointer-events: none; }
 .su-roleadd { font-size: 12px; padding: 2px 8px; min-height: 0; border-radius: 10px; }
 /* wizard: the step in the app's top bar */
 .jr-saved { margin-left: 8px; vertical-align: 2px; }
+.jr-warn { color: var(--warn); background: var(--warn-bg); border-radius: 6px; padding: 6px 8px; }
+.jr-warn svg { width: 14px; height: 14px; vertical-align: -2px; }
+.jr-warn button { margin-left: 6px; }

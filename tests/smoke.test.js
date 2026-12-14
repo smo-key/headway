@@ -301,6 +301,14 @@ ok(!doc.body.classList.contains('start') && doc.querySelector('#startPage').hidd
   click(doc.querySelector('#aiSettingsCard [data-aiprov="claude"]'));
   ok(AI.loadSettings().provider === 'claude' && !doc.querySelector('#aiSettingsCard #aiClaude').hidden,
     'picking the Claude provider persists and reveals its fields');
+  click(doc.querySelector('#aiSettingsCard [data-aiprov="copilot"]'));
+  ok(AI.loadSettings().provider === 'copilot' && !doc.querySelector('#aiSettingsCard #aiCopilot').hidden && doc.querySelector('#aiSettingsCard #aiClaude').hidden,
+    'GitHub Copilot is the third provider; its fields replace the Claude ones');
+  ok(doc.querySelector('#aiSettingsCard #aiCopilotModel') && doc.querySelector('#aiSettingsCard #aiCopilotBin') && doc.querySelector('#aiSettingsCard #aiCopilotCheck'),
+    'Copilot settings: model, CLI path, Check');
+  click(doc.querySelector('#btnAI'));
+  ok([...doc.querySelectorAll('#aiDrawer #aiModelSel option')].some((o) => o.value === 'auto'), 'the drawer lists the Copilot models (auto first)');
+  click(doc.querySelector('#aiDrawer #aiClose'));
   click(doc.querySelector('#aiSettingsCard [data-aiprov="litellm"]'));
   ok(!doc.querySelector('#aiSettingsCard [data-aieffort]'), 'the settings tab carries no effort control (it lives in the drawer)');
   {
@@ -3333,7 +3341,7 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
 
 // ---------------------------------------------------------------- Jira login stays on this machine
 {
-  window.HeadwayJira.saveCreds({ email: 'me@example.com', token: 'SECRET-TOKEN-123' });
+  window.HeadwayJira.saveCreds({ email: 'me@example.com', token: 'SECRET-TOKEN-123', site: 'https://x.atlassian.net' });
   window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira = { site: 'https://x.atlassian.net', project: 'HW' }; })");
   const docJson = JSON.stringify(state());
   const uiJson = window.localStorage.getItem('headway-ui-v1') || '';
@@ -3342,7 +3350,123 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(uiJson.indexOf('SECRET-TOKEN-123') === -1, 'the Jira token is not in the UI snapshot that the file carries');
   ok(docJson.indexOf('x.atlassian.net') !== -1, 'the site and project are shared through the document');
   ok(window.HeadwayJira.credsFor(state()).site === 'https://x.atlassian.net', 'the login pairs with the document site');
+  const eqS = function (a, b, n) { ok(JSON.stringify(a) === JSON.stringify(b), n + ' (got ' + JSON.stringify(a) + ')'); };
+  const J = window.HeadwayJira;
+  const setDocSite = function (site) { window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira.site = " + JSON.stringify(site) + "; })"); };
+  const menuItem = function (re) {
+    // the last match: the disabled message line above names the same action
+    const hits = Array.prototype.filter.call(doc.querySelectorAll('#popover .menu-list [data-mi]'), function (el) { return re.test(el.textContent); });
+    return hits[hits.length - 1] || null;
+  };
+  setDocSite('https://other.atlassian.net');
+  const other = J.credsFor(state());
+  ok(!other.token && !other.email && /other\.atlassian\.net/.test(other.error || ''), 'a document on another site gets no login');
+  // the topbar says so
+  J.refreshStatus();
+  const btnJ = doc.querySelector('#btnJira');
+  ok(btnJ && btnJ.className === 'error' && /Jira login needs attention/.test(btnJ.title) && /Use my Jira login with other\.atlassian\.net/.test(btnJ.title),
+    'the Jira button shows the login problem, with the fix, in its tooltip');
+  // the status menu: the message and the one-click confirm
+  J.statusMenu(btnJ);
+  ok(/your Jira login is for x\.atlassian\.net/.test(doc.querySelector('#popover').textContent), 'the status menu shows the message');
+  const useIt = menuItem(/Use my Jira login with other\.atlassian\.net/);
+  ok(!!useIt, 'the status menu offers “Use my Jira login with other.atlassian.net”');
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'nothing rebinds until it is clicked');
+  if (useIt) click(useIt);
+  eqS(J.loadCreds().site, 'https://other.atlassian.net', 'the click ties the login to the project\'s site');
+  ok(!J.loginProblem(state()), '…and the problem is gone');
+  doc.querySelector('#popover').hidden = true;
+  doc.querySelector('#popover').innerHTML = '';
+  // the Sync dialog offers the same button
+  setDocSite('https://x.atlassian.net');
+  J.syncModal();
+  const mh = doc.querySelector('#modalHost');
+  ok(/Use my Jira login with x\.atlassian\.net/.test(mh.textContent) && !!mh.querySelector('[data-m=bind]'), 'the Sync dialog shows the problem and the button');
+  click(mh.querySelector('[data-m=bind]'));
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'the dialog\'s button binds the login back');
+  window.HeadwayApp.closeModal();
+  // Setup → Jira: which site the login is for, a warning and the button; edits never rebind
+  setDocSite('https://other.atlassian.net');
+  window.HeadwayApp.openSetup('jira');
+  const card = doc.querySelector('#jiraSettingsCard');
+  ok(/Your login is for x\.atlassian\.net/.test(card.textContent), 'Setup says which site the login is for');
+  ok(/This project points at other\.atlassian\.net/.test(card.textContent) && !!card.querySelector('#jrBind'), 'Setup warns and offers the button when the project differs');
+  const jrToken = card.querySelector('#jrToken'), jrSite = card.querySelector('#jrSite'), jrTest = card.querySelector('#jrTest');
+  jrToken.value = 'TOK2';
+  jrToken.dispatchEvent(new window.Event('change', { bubbles: true }));
+  eqS(J.loadCreds(), { email: 'me@example.com', token: 'TOK2', site: 'https://x.atlassian.net' }, 'editing the token keeps the login\'s own site');
+  eqS(jrTest.textContent, 'Test and use with other.atlassian.net', 'Test connection names the switch when the site field differs');
+  jrSite.value = 'x.atlassian.net';
+  jrSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  eqS(jrTest.textContent, 'Test connection', '…and is plain when it matches the login');
+  jrSite.value = 'other.atlassian.net';
+  jrSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  click(card.querySelector('#jrBind'));
+  eqS(J.loadCreds().site, 'https://other.atlassian.net', 'Setup\'s button binds the login');
+  ok(!/This project points at/.test(doc.querySelector('#jiraSettingsCard').textContent), 'the warning goes away');
+  // stale buttons: the project's site changes between drawing and clicking → nothing is bound
+  J.saveCreds({ email: 'me@example.com', token: 'TOK2', site: 'https://x.atlassian.net' });
+  setDocSite('https://other.atlassian.net');
+  J.statusMenu(doc.querySelector('#btnJira'));
+  const staleM = menuItem(/Use my Jira login with other\.atlassian\.net/);
+  setDocSite('https://third.atlassian.net');
+  if (staleM) click(staleM);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a stale status-menu item binds nothing');
+  doc.querySelector('#popover').hidden = true;
+  doc.querySelector('#popover').innerHTML = '';
+  setDocSite('https://other.atlassian.net');
+  J.syncModal();
+  const staleD = doc.querySelector('#modalHost [data-m=bind]');
+  setDocSite('https://third.atlassian.net');
+  if (staleD) click(staleD);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a stale Sync dialog button binds nothing');
+  ok(/Use my Jira login with third\.atlassian\.net/.test(doc.querySelector('#modalHost').textContent), '…and the dialog redraws with the new site');
+  window.HeadwayApp.closeModal();
+  setDocSite('https://other.atlassian.net');
+  window.HeadwayApp.openSetup('jira');
+  const staleS = doc.querySelector('#jrBind');
+  setDocSite('https://third.atlassian.net');
+  if (staleS) click(staleS);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a stale Setup button binds nothing');
+  // "Test and use with <host>" only for the host it showed
+  window.HeadwayApp.openSetup('jira');
+  const tSite = doc.querySelector('#jrSite'), tBtn = doc.querySelector('#jrTest');
+  tSite.value = 'other.atlassian.net';
+  tSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  eqS(tBtn.textContent, 'Test and use with other.atlassian.net', 'the Test button names the host');
+  tSite.value = 'fourth.atlassian.net'; // changed without the label following
+  click(tBtn);
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', 'a click for a host the button did not show binds nothing');
+  eqS(tBtn.textContent, 'Test and use with fourth.atlassian.net', '…and the button relabels');
+  // an invalid site: no request, no bind, a clear message
+  tSite.value = 'evil.com x.atlassian.net';
+  tSite.dispatchEvent(new window.Event('input', { bubbles: true }));
+  click(tBtn);
+  ok(/isn't a valid address: "evil\.com x\.atlassian\.net"/.test(doc.querySelector('#jrTestOut').textContent), 'Test refuses an invalid site and says why');
+  eqS(J.loadCreds().site, 'https://x.atlassian.net', '…binding nothing');
+  setDocSite('evil.com\\@x.atlassian.net');
+  window.HeadwayApp.openSetup('jira');
+  ok(/isn't a valid address/.test(doc.querySelector('#jiraSettingsCard').textContent) && !doc.querySelector('#jrBind'), 'an invalid project site: the warning, no bind button');
+  // a login saved before logins kept their site
+  setDocSite('https://other.atlassian.net');
+  J.saveCreds({ email: 'me@example.com', token: 'TOK2' });
+  window.HeadwayApp.openSetup('jira');
+  ok(/not tied to a site yet/.test(doc.querySelector('#jiraSettingsCard').textContent) && !!doc.querySelector('#jrBind'), 'an unbound login says so and offers the button');
+  setDocSite('https://x.atlassian.net');
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
   window.localStorage.removeItem('headway-jira-v1');
+  // the per-person workstream filter keys on the open document; the browser build has one
+  ok(window.HeadwayApp.ai.docKey() === 'local', 'the browser build keys the Jira filter as local');
+  // the Sync dialog without a login still opens (and reads the filter) without throwing
+  window.HeadwayJira.saveWsFilter('local', ['Gone']);
+  let threw = null;
+  try { window.HeadwayJira.syncModal(); window.HeadwayJira.statusMenu(doc.querySelector('#btnJira') || doc.body); } catch (e) { threw = e; }
+  ok(!threw, 'Sync dialog and status menu open without a login' + (threw ? ': ' + threw.message : ''));
+  ok(/Add your Jira login/.test(doc.querySelector('#modalHost').textContent), 'the dialog asks for the login');
+  window.HeadwayJira.saveWsFilter('local', null);
+  window.HeadwayApp.closeModal();
+  doc.querySelector('#popover').hidden = true;
+  doc.querySelector('#popover').innerHTML = '';
 }
 
 // ---------------------------------------------------------------- workstream via context menu
@@ -5905,9 +6029,10 @@ ok(window.__headway.saveFileName() === state().meta.title + '.xlsx',
     ok(st.startDay === window.RM.sprintStartDay(state().meta, t2) && st.durDays != null, 'the story gets its own timeline in that sprint');
     const stRow2 = doc.querySelector('#sprintView .spv-row[data-spst="' + st.id + '"]');
     stRow2.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
-    click(menu().find(b => /With feature/.test(b.textContent)));
+    click(menu().find(b => /Move to sprint/.test(b.textContent)));
+    click(menu().find(b => /Unscheduled/.test(b.textContent)));
     const st2 = state().items.find(i => i.id === stRow.dataset.spid).stories.find(s => s.id === st.id);
-    ok(st2.startDay == null, 'With feature drops the story timeline again');
+    ok(st2.startDay == null, 'Move to sprint › Unscheduled drops the story timeline again');
     click(doc.querySelector('#sprintView [data-spdd="level"]'));
     click(menu().find(b => /Feature/.test(b.textContent)));
   }
@@ -6778,43 +6903,48 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
       ok(state().history.length === hLen, 'and a pass that moves nothing adds no version-history entry');
     });
 }).then(() => {
-  // ⌘+ / ⌘- zoom the Planning timeline (Ctrl on other platforms)
+  // ⌥⌘+ / ⌥⌘− zoom the Planning timeline (Ctrl+Alt on other platforms);
+  // plain ⌘+ / ⌘− / ⌘0 are the whole-app zoom (desktop) or the browser's own
   window.HeadwayApp.ai.setView('planning');
   if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
   // an earlier check can leave a dialog up: Escape closes it
   if (!doc.querySelector('#modalHost').hidden) window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   const wp = () => window.HeadwayApp.ai.ui().weekPx;
-  const zkey = (k, o, target) => {
-    const ev = new window.KeyboardEvent('keydown', Object.assign({ key: k, metaKey: true, bubbles: true, cancelable: true }, o || {}));
+  // with ⌥ held e.key is a symbol (≠, –, ±, —): the handler goes by e.code
+  const zkey = (k, code, o, target) => {
+    const ev = new window.KeyboardEvent('keydown', Object.assign({ key: k, code: code, metaKey: true, altKey: true, bubbles: true, cancelable: true }, o || {}));
     (target || window).dispatchEvent(ev);
     return ev;
   };
   ok(typeof wp() === 'number', 'the UI reports the zoom (weekPx)');
   let w = wp();
-  const evIn = zkey('=');
-  ok(wp() > w, '⌘= zooms the timeline in (' + w + ' → ' + wp() + ')');
+  const evIn = zkey('≠', 'Equal');
+  ok(wp() > w, '⌥⌘= zooms the timeline in (' + w + ' → ' + wp() + ')');
   ok(evIn.defaultPrevented, 'and keeps the browser from page-zooming');
   w = wp();
-  zkey('-');
-  ok(wp() < w, '⌘- zooms out');
-  w = wp(); zkey('+', { shiftKey: true });
-  ok(wp() > w, '⌘+ (⇧⌘=) zooms in');
-  w = wp(); zkey('_', { shiftKey: true });
-  ok(wp() < w, '⌘_ zooms out');
-  w = wp(); zkey('+', { code: 'NumpadAdd' });
+  zkey('–', 'Minus');
+  ok(wp() < w, '⌥⌘- zooms out');
+  w = wp(); zkey('±', 'Equal', { shiftKey: true });
+  ok(wp() > w, '⌥⌘+ (⇧⌥⌘=) zooms in');
+  w = wp(); zkey('—', 'Minus', { shiftKey: true });
+  ok(wp() < w, '⌥⌘_ zooms out');
+  w = wp(); zkey('+', 'NumpadAdd');
   ok(wp() > w, 'numpad + zooms in');
-  w = wp(); zkey('-', { code: 'NumpadSubtract' });
+  w = wp(); zkey('-', 'NumpadSubtract');
   ok(wp() < w, 'numpad - zooms out');
-  w = wp(); zkey('=', { metaKey: false, ctrlKey: true });
-  ok(wp() > w, 'Ctrl+= works too');
-  w = wp(); zkey('-', { metaKey: false, ctrlKey: true });
-  ok(wp() < w, 'Ctrl+- works too');
-  w = wp(); zkey('=', { metaKey: false });
-  ok(wp() === w, 'a bare = does nothing');
+  w = wp(); zkey('=', 'Equal', { metaKey: false, ctrlKey: true });
+  ok(wp() > w, 'Ctrl+Alt+= works too');
+  w = wp(); zkey('-', 'Minus', { metaKey: false, ctrlKey: true });
+  ok(wp() < w, 'Ctrl+Alt+- works too');
+  w = wp(); zkey('≠', 'Equal', { metaKey: false });
+  ok(wp() === w, 'a bare ⌥= does nothing');
+  w = wp();
+  const evPlain = zkey('=', 'Equal', { altKey: false });
+  ok(wp() === w && !evPlain.defaultPrevented, 'browser build: ⌘= leaves the timeline alone and the page zoom to the browser');
   const rf = doc.querySelector('#rowFilter');
   rf.focus();
   w = wp();
-  const evTyping = zkey('=', null, rf);
+  const evTyping = zkey('≠', 'Equal', null, rf);
   ok(wp() === w && !evTyping.defaultPrevented, 'ignored while typing in the filter box');
   rf.blur();
   const ce = doc.createElement('div');
@@ -6822,32 +6952,129 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   doc.body.appendChild(ce);
   ce.focus();
   w = wp();
-  const evCe = zkey('=', null, ce);
+  const evCe = zkey('≠', 'Equal', null, ce);
   ok(doc.activeElement === ce && wp() === w && !evCe.defaultPrevented, 'ignored inside a contenteditable');
   ce.blur(); ce.remove();
   click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
   ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
   w = wp();
-  const evModal = zkey('=');
+  const evModal = zkey('≠', 'Equal');
   ok(wp() === w && !evModal.defaultPrevented, 'ignored while a dialog is open');
   window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   window.HeadwayApp.ai.setView('scoping');
   w = wp();
-  const evSc = zkey('=');
+  const evSc = zkey('≠', 'Equal');
   ok(wp() === w && !evSc.defaultPrevented, 'ignored in Scoping');
   window.HeadwayApp.ai.setView('planning');
   click(doc.querySelector('.menu-btn[data-menu="view"]'));
-  const zin = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom in/.test(b.textContent));
-  const zout = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom out/.test(b.textContent));
-  ok(!!zin && /⌘\+/.test(zin.textContent) && !!zout && /⌘−/.test(zout.textContent), 'the View menu shows ⌘+ / ⌘− beside Zoom in / out');
+  const zin = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom timeline in/.test(b.textContent));
+  const zout = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Zoom timeline out/.test(b.textContent));
+  ok(!!zin && /⌥⌘\+/.test(zin.textContent) && !!zout && /⌥⌘−/.test(zout.textContent), 'the View menu shows ⌥⌘+ / ⌥⌘− beside Zoom timeline in / out');
+  ok(![...doc.querySelectorAll('#popover .menu-list button[data-mi]')].some((b) => /Actual Size/.test(b.textContent)),
+    'browser build: no whole-app zoom items in View');
   doc.querySelector('#popover').hidden = true;
   click(doc.querySelector('.menu-btn[data-menu="file"]'));
   const helpBtn = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Shortcuts & help/.test(b.textContent));
   ok(!!helpBtn, 'File offers Shortcuts & help');
   click(helpBtn);
-  ok(/⌘\+/.test(doc.querySelector('#modalHost').textContent) && /⌘−/.test(doc.querySelector('#modalHost').textContent),
-    'the help dialog mentions ⌘+ / ⌘−');
+  ok(/⌥⌘\+/.test(doc.querySelector('#modalHost').textContent) && /⌥⌘−/.test(doc.querySelector('#modalHost').textContent),
+    'the help dialog mentions ⌥⌘+ / ⌥⌘−');
   window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+}).then(() => {
+  // whole-app zoom (desktop): ⌘+ / ⌘− / ⌘0 go to HeadwayDesktop.zoomStep in
+  // any view. Stubbed after boot — a __TAURI__ present at boot would start
+  // desktop.js's init. Both are read when the key or menu fires.
+  const calls = [];
+  const hadDesktop = window.HeadwayDesktop;
+  window.__TAURI__ = {};
+  window.HeadwayDesktop = { zoomStep: (d) => { calls.push(d); return Promise.resolve(1); }, zoomLevel: () => 1.25 };
+  window.HeadwayApp.ai.setView('planning');
+  if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+  if (!doc.querySelector('#modalHost').hidden) window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  const wp = () => window.HeadwayApp.ai.ui().weekPx;
+  const key = (k, o) => {
+    const ev = new window.KeyboardEvent('keydown', Object.assign({ key: k, metaKey: true, bubbles: true, cancelable: true }, o || {}));
+    window.dispatchEvent(ev);
+    return ev;
+  };
+  let w = wp();
+  const evIn = key('=', { code: 'Equal' });
+  ok(JSON.stringify(calls) === '[1]' && evIn.defaultPrevented, '⌘= zooms the whole app in (zoomStep(1))');
+  ok(wp() === w, 'and leaves the timeline week width alone');
+  calls.length = 0; key('-', { code: 'Minus' });
+  ok(JSON.stringify(calls) === '[-1]', '⌘- zooms the whole app out (zoomStep(-1))');
+  calls.length = 0; key('0', { code: 'Digit0' });
+  ok(JSON.stringify(calls) === '[0]', '⌘0 resets the whole app to 100% (zoomStep(0))');
+  calls.length = 0; key('+', { code: 'Equal', shiftKey: true }); key('_', { code: 'Minus', shiftKey: true });
+  key('+', { code: 'NumpadAdd' }); key('-', { code: 'NumpadSubtract' });
+  ok(JSON.stringify(calls) === '[1,-1,1,-1]', '⇧⌘=, ⇧⌘-, numpad + / - step too');
+  calls.length = 0; key('=', { code: 'Equal', metaKey: false, ctrlKey: true });
+  ok(JSON.stringify(calls) === '[1]', 'Ctrl+= works too');
+  calls.length = 0; w = wp();
+  key('≠', { code: 'Equal', altKey: true });
+  ok(wp() > w && calls.length === 0, '⌥⌘= grows the timeline week width and leaves the app zoom alone');
+  key('–', { code: 'Minus', altKey: true });
+  window.HeadwayApp.ai.setView('scoping');
+  calls.length = 0; key('=', { code: 'Equal' });
+  ok(JSON.stringify(calls) === '[1]', 'the app zoom works on Scoping too');
+  // while typing in a text field the window zoom still works (like ⌘S)
+  const sf = doc.querySelector('#rowFilter');
+  sf.focus();
+  calls.length = 0;
+  const evField = new window.KeyboardEvent('keydown', { key: '=', code: 'Equal', metaKey: true, bubbles: true, cancelable: true });
+  sf.dispatchEvent(evField);
+  ok(JSON.stringify(calls) === '[1]' && evField.defaultPrevented, 'the app zoom works while focus is in a text field');
+  ok(doc.activeElement === sf, '…and leaves the field focused');
+  sf.blur();
+  // ⌥⌘= / ⌥⌘- zoom the timeline on Budgeting too, as the View menu does
+  ok(window.HeadwayApp.ai.setView('budget') === true, 'setup: Budgeting is on');
+  calls.length = 0; w = wp();
+  key('≠', { code: 'Equal', altKey: true });
+  ok(wp() > w && calls.length === 0, '⌥⌘= zooms the timeline on Budgeting');
+  w = wp();
+  key('–', { code: 'Minus', altKey: true });
+  ok(wp() < w, '⌥⌘- zooms it out on Budgeting');
+  window.HeadwayApp.ai.setView('planning');
+  click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
+  ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
+  calls.length = 0;
+  const evModal = key('=', { code: 'Equal' });
+  ok(calls.length === 0 && !evModal.defaultPrevented, 'no app zoom while a dialog is open');
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  click(doc.querySelector('.menu-btn[data-menu="view"]'));
+  const btns = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')];
+  const find = (re) => btns.find((b) => re.test(b.querySelector('span').textContent));
+  const zi = find(/^Zoom In$/), zo = find(/^Zoom Out$/), as = find(/^Actual Size/);
+  ok(!!zi && /⌘\+/.test(zi.textContent) && !!zo && /⌘−/.test(zo.textContent) && !!as && /⌘0/.test(as.textContent),
+    'desktop: View offers Zoom In ⌘+, Zoom Out ⌘−, Actual Size ⌘0');
+  ok(!!as && /Actual Size \(125%\)/.test(as.textContent), 'Actual Size shows the current level (125%)');
+  const ti = find(/^Zoom timeline in$/), to = find(/^Zoom timeline out$/);
+  ok(!!ti && /⌥⌘\+/.test(ti.textContent) && !!to && /⌥⌘−/.test(to.textContent), 'the timeline items show ⌥⌘+ / ⌥⌘−');
+  calls.length = 0;
+  if (zi) click(zi);
+  click(doc.querySelector('.menu-btn[data-menu="view"]'));
+  const as2 = [...doc.querySelectorAll('#popover .menu-list button[data-mi]')].find((b) => /Actual Size/.test(b.textContent));
+  if (as2) click(as2);
+  ok(JSON.stringify(calls) === '[1,0]', 'the menu items step the app zoom');
+  doc.querySelector('#popover').hidden = true;
+  // macOS turns these items into native accelerators that call fn directly,
+  // past the key handler: each fn guards itself
+  const viewFn = (re) => (window.HeadwayApp.menuItems('view').find((m) => m && re.test(m.label || '')) || {}).fn;
+  click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
+  ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
+  calls.length = 0; w = wp();
+  [/^Zoom In$/, /^Zoom Out$/, /^Actual Size/, /^Zoom timeline in$/, /^Zoom timeline out$/].forEach((re) => { const f = viewFn(re); if (f) f(); else calls.push('missing ' + re); });
+  ok(calls.length === 0 && wp() === w, 'with a dialog open the zoom menu items do nothing (no zoomStep, week width unchanged)');
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  window.HeadwayApp.ai.setView('scoping');
+  w = wp(); viewFn(/^Zoom timeline in$/)();
+  ok(wp() === w, 'Zoom timeline in does nothing on Scoping');
+  window.HeadwayApp.ai.setView('planning');
+  w = wp(); viewFn(/^Zoom timeline in$/)();
+  ok(wp() > w, 'and works on Planning');
+  viewFn(/^Zoom timeline out$/)();
+  delete window.__TAURI__;
+  if (hadDesktop) window.HeadwayDesktop = hadDesktop; else delete window.HeadwayDesktop;
 }).then(() => {
   // a reload under the wizard is a real reload: no undo back into the old copy
   window.HeadwayApp.ai.commit('local edit', (s) => { s.meta.vision = 'LOCAL'; });
@@ -6937,6 +7164,417 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
         'restoring the local copy: the same toast');
       w2.close();
     });
+}).then(async () => {
+  // ---------------------------------------- Jira status, read-only (spec §6)
+  const A = window.HeadwayApp;
+  const zKey = (shift) => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'z', metaKey: true, shiftKey: !!shift, bubbles: true }));
+  if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
+  // a probe feature with one story (the document here may have none)
+  A.ai.commit('probe jira item', (s) => {
+    s.items.push({ id: 'jzProbe', num: window.RM.nextNum(s), phaseId: s.phases[0].id, feature: 'Jira probe',
+      startDay: 0, durDays: 5, stories: [{ id: 'jzProbeSt', title: 'Jira probe story', num: 9901 }] });
+    s.items = window.RM.normalizeState(window.RM.clone(s)).items;
+  });
+  const jIt = window.RM.itemById(state(), 'jzProbe');
+  const jSt = jIt.stories[0];
+  A.ai.commit('probe jira keys', (s) => {
+    s.meta.jira = s.meta.jira || {};
+    delete s.meta.jira.project;
+    const x = window.RM.itemById(s, jIt.id);
+    x.jiraKey = 'HW-501';
+    x.stories[0].jiraKey = 'HW-502';
+  });
+  click(doc.querySelector('#viewTabs [data-view="scoping"]'));
+  ok(!doc.querySelector('#hdrSprints .sc-hcell[data-col="jiraStatus"]'), 'Scoping: no Jira status column without a Jira project');
+
+  // the quiet commit saves but never becomes an undo step
+  if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+  const qOk = A.ai.commitQuiet('jira status', (s) => {
+    s.jiraStatus = { status: { 'HW-501': { n: 'In Review', c: 'indeterminate' }, 'HW-502': { n: 'Done', c: 'done' } }, at: new Date().toISOString() };
+  });
+  ok(qOk === true && state().jiraStatus.status['HW-501'].n === 'In Review', 'commitQuiet writes the document (state.jiraStatus) and says so');
+  // the last-sent records ride across undo too (U3): a sync recorded after
+  // the keys were set must survive an undo past it
+  A.ai.commitQuiet('jira sent', (s) => { s.meta.jira.sent = { 'HW-501': { owner: 'feature:' + jIt.id, f: {}, labels: [], type: 'Story', sprint: null } }; });
+  zKey();
+  ok(!window.RM.itemById(state(), jIt.id).jiraKey, '⌘Z after commitQuiet undoes the edit before it');
+  ok(state().jiraStatus && state().jiraStatus.status['HW-501'].n === 'In Review', '…and does not revert the status');
+  ok(state().meta.jira.sent && state().meta.jira.sent['HW-501'] && state().meta.jira.sent['HW-501'].type === 'Story', '…nor the last-sent records (meta.jira.sent)');
+  zKey(true);
+  ok(window.RM.itemById(state(), jIt.id).jiraKey === 'HW-501' && state().jiraStatus.status['HW-502'].n === 'Done',
+    '⌘⇧Z brings the keys back, statuses intact');
+  ok(state().meta.jira.sent && state().meta.jira.sent['HW-501'], '…and the last-sent records too');
+  // the held type changes (meta.jira.retypesHeld) describe Jira too: undo
+  // past a manual sync that applied them must not bring them back…
+  A.ai.commit('probe held types', (s) => { s.meta.jira.retypesHeld = ['HW-501']; });
+  A.ai.commit('jira sync', (s) => { delete s.meta.jira.retypesHeld; window.RM.itemById(s, jIt.id).feature += ' (synced)'; });
+  zKey();
+  ok(!/\(synced\)/.test(window.RM.itemById(state(), jIt.id).feature), '⌘Z undoes the manual sync commit');
+  ok(!state().meta.jira.retypesHeld, '…without bringing back the type changes it applied (retypesHeld)');
+  zKey(true);
+  ok(!state().meta.jira.retypesHeld, '⌘⇧Z: still none');
+  // …and a list written quietly after an edit survives undoing the edit
+  A.ai.commit('probe edit', (s) => { window.RM.itemById(s, jIt.id).feature += ' (edit)'; });
+  A.ai.commitQuiet('jira sync', (s) => { s.meta.jira.retypesHeld = ['HW-501']; });
+  zKey();
+  ok(!/\(edit\)/.test(window.RM.itemById(state(), jIt.id).feature) && JSON.stringify(state().meta.jira.retypesHeld) === '["HW-501"]',
+    '⌘Z undoes the edit and keeps the quietly written retypesHeld');
+  A.ai.commitQuiet('probe cleanup', (s) => { delete s.meta.jira.retypesHeld; });
+
+  // with a project set, Scoping shows the column
+  A.ai.commit('probe jira project', (s) => { s.meta.jira.project = 'HW'; });
+  ok(!!doc.querySelector('#hdrSprints .sc-hcell[data-col="jiraStatus"]'), 'Scoping: a Jira status column when the document has a Jira project');
+  const scPill = doc.querySelector('#rows .row.item[data-id="' + jIt.id + '"] .sc-cell[data-col="jiraStatus"] .jira-pill');
+  ok(!!scPill && scPill.textContent === 'In Review' && scPill.classList.contains('jp-prog'), 'Scoping: the feature row shows its status pill');
+
+  // detail panel: the pill sits beside the key, feature and story
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
+  click(doc.querySelector('#rows .row.item[data-id="' + jIt.id + '"] .r-num'));
+  const fPill = doc.querySelector('#panel .p-sec[data-sec="integrations"] .jira-pill');
+  ok(!!fPill && fPill.textContent === 'In Review' && fPill.parentNode.querySelector('input[data-f="jiraKey"]'),
+    'feature panel: the status pill sits next to the Jira key');
+  ok(/read-only/.test(fPill && fPill.title), 'the pill says it is read-only');
+  // a status write while a field is being typed in waits (U1): the input
+  // keeps its node, its half-typed text and its focus
+  {
+    const keyInp = doc.querySelector('#panel input[data-f="jiraKey"]');
+    keyInp.focus();
+    keyInp.value = 'HW-50';
+    const before = JSON.stringify(state().jiraStatus);
+    const fake = { post: () => Promise.resolve({ issues: [{ key: 'HW-501', fields: { status: { name: 'Blocked', statusCategory: { key: 'indeterminate' } } } }] }) };
+    const stored = await window.HeadwayJira.refreshAfterSync(fake, state().meta.title);
+    ok(stored === false, 'the status store reports not-stored while a panel field is focused');
+    ok(keyInp.isConnected && keyInp.value === 'HW-50' && doc.activeElement === keyInp, '…and the input keeps its node, half-typed text and focus');
+    ok(JSON.stringify(state().jiraStatus) === before, '…and nothing was written yet');
+    // R1: the held write lands once the field is left, the typed value kept
+    keyInp.value = 'HW-501';
+    keyInp.blur();
+    await new Promise((r) => setTimeout(r, 30));
+    ok(state().jiraStatus.status['HW-501'].n === 'Blocked', 'the held status write lands when the field is left');
+    const keyInp2 = doc.querySelector('#panel input[data-f="jiraKey"]');
+    ok(!!keyInp2 && keyInp2.value === 'HW-501', '…and the Jira key input shows its value');
+    // a focused button in the panel is not typing: writes go straight through
+    const pBtn = doc.querySelector('#panel button');
+    pBtn.focus();
+    ok(doc.activeElement === pBtn && A.ai.commitQuiet('jira status', (s) => { s.jiraStatus.status['HW-501'] = { n: 'In Review', c: 'indeterminate' }; }) === true,
+      'a focused panel button does not hold a quiet write');
+    pBtn.blur();
+    // the assistant's compose box keeps focus after a send: not a field render() replaces
+    click(doc.querySelector('#btnAI'));
+    const aiIn = doc.querySelector('#aiDrawer #aiInput');
+    aiIn.focus();
+    ok(doc.activeElement === aiIn && A.ai.commitQuiet('jira status', (s) => { s.jiraStatus.at = 'ai-probe'; }) === true && state().jiraStatus.at === 'ai-probe',
+      'with the AI input focused a quiet status write lands at once');
+    click(doc.querySelector('#aiDrawer #aiClose'));
+    if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+  }
+  click(doc.querySelector('#panel [data-pst-edit="' + jSt.id + '"]'));
+  const sPill = doc.querySelector('#panel .p-sec[data-sec="st-integrations"] .jira-pill');
+  ok(!!sPill && sPill.textContent === 'Done' && sPill.classList.contains('jp-done') && sPill.parentNode.querySelector('input[data-stf="jiraKey"]'),
+    'story panel: the status pill sits next to the Jira key');
+
+  // U10: an AI-panel "#N" reference to a STORY selects the story (stories
+  // share the number pool); an unknown number says "No item #N"
+  {
+    click(doc.querySelector('#viewTabs [data-view="scoping"]'));
+    click(doc.querySelector('#btnAI'));
+    const drawer = doc.querySelector('#aiDrawer');
+    const link = (n) => {
+      const a = doc.createElement('a');
+      a.className = 'ai-ref'; a.dataset.num = String(n); a.href = '#'; a.textContent = '#' + n;
+      drawer.appendChild(a);
+      click(a);
+      a.remove();
+    };
+    window.__headway.selectItem(null);
+    ok(window.__headway.getInfo().selStory === null, 'setup: nothing selected');
+    link(jSt.num);
+    const inf = window.__headway.getInfo();
+    ok(inf.selectedId === jIt.id && inf.selStory === jSt.id, 'a story reference selects the story (selStory set, its feature the selection)');
+    ok(inf.expanded[jIt.id] === true && !!doc.querySelector('#rows .row.story[data-story="' + jSt.id + '"]'), '…with its feature expanded so the story row shows');
+    ok(!!doc.querySelector('#panel .p-sec[data-sec="st-integrations"] input[data-stf="jiraKey"]'), '…and the panel shows the story');
+    ok(inf.view === 'scoping', '…staying on Scoping');
+    link(jIt.num);
+    ok(window.__headway.getInfo().selectedId === jIt.id && window.__headway.getInfo().selStory === null, 'a feature reference still selects the feature');
+    const toastsBefore = doc.querySelectorAll('#toasts .toast').length;
+    link(987654);
+    const ts = [...doc.querySelectorAll('#toasts .toast')].map((t) => t.textContent);
+    ok(ts.length > toastsBefore && /No item #987654/.test(ts[ts.length - 1]), 'an unknown number toasts "No item #…"');
+    click(doc.querySelector('#aiDrawer #aiClose'));
+  }
+
+  // Planning: Key and Jira columns, hidden until asked for
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
+  ok(!doc.querySelector('#hlCols i[data-plcol="jkey"]') && !doc.querySelector('#hlCols i[data-plcol="jstat"]'),
+    'Planning: Key and Jira columns are hidden by default');
+  const plPick = (re) => {
+    click(doc.querySelector('#plColsAdd'));
+    const b = Array.from(doc.querySelectorAll('#popover .menu-list button')).find(x => re.test(x.textContent.trim()));
+    ok(!!b, 'the columns menu offers ' + re);
+    if (b) click(b);
+  };
+  plPick(/^Key$/);
+  plPick(/^Jira$/);
+  const plRow = doc.querySelector('#rows .row.item[data-id="' + jIt.id + '"]');
+  ok(!!doc.querySelector('#hlCols i[data-plcol="jkey"]') && !!doc.querySelector('#hlCols i[data-plcol="jstat"]'), 'switched on, both headers show');
+  ok(plRow.querySelector('.r-jkey') && plRow.querySelector('.r-jkey').textContent === 'HW-501', 'the Key column shows the Jira key');
+  const plPill = plRow.querySelector('.r-jstat .jira-pill');
+  ok(!!plPill && plPill.textContent === 'In Review', 'the Jira column shows the status pill');
+
+  // ------------------------------------------------------------ story bars drag between features (spec §8)
+  {
+    click(doc.querySelector('#viewTabs [data-view="planning"]'));
+    const seedId = doc.querySelector('#rows .row.item:not(.ms)').dataset.id;
+    const [aId, bId, cId] = ['dg_fa', 'dg_fb', 'dg_fc'];
+    const day0 = 5;
+    window.HeadwayApp.ai.commit('drag probe stories', (s) => {
+      let n = window.RM.nextNum(s);
+      const seed = window.RM.itemById(s, seedId);
+      [aId, bId, cId].forEach((id) => {
+        const f = window.RM.clone(seed);
+        f.id = id; f.num = n++; f.feature = 'Drag ' + id; f.deps = []; f.locked = false; delete f.order;
+        f.startDay = day0; f.durDays = 10;
+        s.items.push(f);
+      });
+      const mk = (id, t) => ({ id, title: t, done: false, num: n++, startDay: day0, durDays: 5 });
+      window.RM.itemById(s, aId).stories = [mk('dg_s', 'drag me'), mk('dg_a2', 'stays in A')];
+      window.RM.itemById(s, bId).stories = [mk('dg_b1', 'B one'), mk('dg_b2', 'B two')];
+      window.RM.itemById(s, cId).stories = [mk('dg_c1', 'C one')];
+    });
+    // Feature detail with A and B open and C collapsed
+    window.eval("document.querySelector('[data-menu=\"view\"]').click()");
+    click(Array.from(doc.querySelectorAll('#popover .menu-list button')).find(b => /Collapse all features/.test(b.textContent)));
+    click(doc.querySelector('#rows .row.item[data-id="' + aId + '"] [data-act="stories"]'));
+    click(doc.querySelector('#rows .row.item[data-id="' + bId + '"] [data-act="stories"]'));
+    ok(!!doc.querySelector('#rows .row.story[data-story="dg_b1"]') && !doc.querySelector('#rows .row.story[data-story="dg_c1"]'),
+      'probe layout: B is open, C is collapsed');
+    // jsdom has no layout: give every row a 20px slot in page order
+    const layout = () => {
+      Array.from(doc.querySelectorAll('#rows .row')).forEach((r, i) => {
+        const rect = { top: i * 20, bottom: i * 20 + 20, height: 20, left: 0, right: 2000, width: 2000 };
+        r.getBoundingClientRect = () => rect;
+      });
+    };
+    const rowTop = (sel) => Array.from(doc.querySelectorAll('#rows .row')).indexOf(doc.querySelector(sel)) * 20;
+    const storyOf = (sid) => {
+      const f = state().items.find(i => (i.stories || []).some(x => x.id === sid));
+      return { f, st: f && f.stories.find(x => x.id === sid) };
+    };
+    const ids = (fid) => state().items.find(i => i.id === fid).stories.map(x => x.id);
+    const bar = (sid) => doc.querySelector('#rows [data-stbar="' + sid + '"]');
+    const undo = () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }));
+    const dragFrom = (el, x0, y0, x1, y1, beforeUp) => {
+      el.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: x0, clientY: y0 }));
+      window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: x0 + (x1 - x0) / 2, clientY: y0 + (y1 - y0) / 2 }));
+      window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: x1, clientY: y1 }));
+      if (beforeUp) beforeUp();
+      window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: x1, clientY: y1 }));
+    };
+    const sRowSel = '#rows .row.story[data-story="dg_s"]';
+
+    // vertical: S (in A) lands between B1 and B2, keeping its dates
+    layout();
+    const b2Top = rowTop('#rows .row.story[data-story="dg_b2"]');
+    const s0 = Object.assign({}, storyOf('dg_s').st);
+    let sawIndicator = false, sawBarStill = false;
+    const left0 = bar('dg_s').style.left;
+    dragFrom(bar('dg_s'), 500, rowTop(sRowSel) + 10, 560, b2Top + 4, () => {
+      const ind = doc.querySelector('.drop-indicator');
+      sawIndicator = !!ind && ind.style.display !== 'none';
+      sawBarStill = bar('dg_s').style.left === left0 && !doc.body.classList.contains('dragging-x');
+    });
+    let got = storyOf('dg_s');
+    ok(got.f && got.f.id === bId, 'a vertical story-bar drag moves the story to the feature under the pointer');
+    ok(JSON.stringify(ids(bId)) === JSON.stringify(['dg_b1', 'dg_s', 'dg_b2']),
+      'it lands between the two stories it was dropped between (' + ids(bId) + ')');
+    ok(got.st.startDay === s0.startDay && got.st.durDays === s0.durDays, 'a vertical drag keeps the story\'s dates');
+    ok(sawIndicator, 'a vertical drag shows the drop indicator');
+    ok(sawBarStill, 'a vertical drag is not a sideways (time) drag');
+    ok(!doc.querySelector('.drop-indicator'), 'the indicator goes away on drop');
+    undo();
+    ok(JSON.stringify(ids(aId)) === JSON.stringify(['dg_s', 'dg_a2']) && ids(bId).indexOf('dg_s') === -1,
+      'one undo puts the story back in its old feature and place');
+
+    // vertical onto a collapsed feature's row: appended as its last story
+    layout();
+    dragFrom(bar('dg_s'), 500, rowTop(sRowSel) + 10, 500, rowTop('#rows .row.item[data-id="' + cId + '"]') + 10);
+    ok(JSON.stringify(ids(cId)) === JSON.stringify(['dg_c1', 'dg_s']),
+      'dropping a story bar on a collapsed feature appends it there (' + ids(cId) + ')');
+    ok(storyOf('dg_s').st.startDay === s0.startDay, 'and keeps its dates');
+    undo();
+
+    // horizontal: a move in time, same parent
+    layout();
+    let y = rowTop(sRowSel) + 10;
+    dragFrom(bar('dg_s'), 500, y, 900, y + 3);
+    got = storyOf('dg_s');
+    ok(got.f.id === aId && got.st.startDay !== s0.startDay && got.st.durDays === s0.durDays,
+      'a horizontal story-bar drag moves it in time, in the same feature');
+    undo();
+
+    // mostly diagonal, |dx| > |dy| at the threshold: a time move, even if it then wanders down
+    layout();
+    y = rowTop(sRowSel) + 10;
+    bar('dg_s').dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 500, clientY: y }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 505, clientY: y + 4 }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 900, clientY: b2Top + 4 }));
+    window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: 900, clientY: b2Top + 4 }));
+    got = storyOf('dg_s');
+    ok(got.f.id === aId && got.st.startDay !== s0.startDay, 'a drag that starts mostly sideways stays a move in time');
+    undo();
+
+    // a resize handle dragged vertically stays a resize
+    layout();
+    y = rowTop(sRowSel) + 10;
+    dragFrom(bar('dg_s').querySelector('[data-act="sh-r"]'), 500, y, 560, b2Top + 4);
+    got = storyOf('dg_s');
+    ok(got.f.id === aId && got.st.durDays !== s0.durDays && got.st.startDay === s0.startDay,
+      'a resize handle dragged vertically still resizes, no reparent');
+    undo();
+
+    // Escape during a vertical drag: nothing changes
+    layout();
+    y = rowTop(sRowSel) + 10;
+    const snapStories = () => JSON.stringify(state().items.map(i => [i.id, (i.stories || []).map(x => [x.id, x.startDay, x.durDays])]));
+    const snap0 = snapStories();
+    dragFrom(bar('dg_s'), 500, y, 500, b2Top + 4, () => {
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      ok(!doc.querySelector('.drop-indicator'), 'Escape removes the drop indicator');
+    });
+    ok(snapStories() === snap0, 'Escape during a vertical story-bar drag changes nothing');
+
+    // the pointer taken away mid vertical drag: nothing changes and the bar
+    // is not left marked as dragging
+    layout();
+    y = rowTop(sRowSel) + 10;
+    bar('dg_s').dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 500, clientY: y }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 500, clientY: (y + b2Top) / 2 }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 500, clientY: b2Top + 4 }));
+    ok(bar('dg_s').classList.contains('dragging'), 'setup: the bar is .dragging mid vertical drag');
+    window.dispatchEvent(new window.MouseEvent('pointercancel', { bubbles: true }));
+    ok(!bar('dg_s').classList.contains('dragging'), 'a pointercancel during a vertical drag leaves no .dragging bar');
+    ok(!doc.querySelector('.drop-indicator') && snapStories() === snap0, '…removes the indicator and changes nothing');
+
+    // R1: a quiet write during a drag is held and lands at the drag's end
+    layout();
+    y = rowTop(sRowSel) + 10;
+    let heldOk = null, midAt = null;
+    dragFrom(bar('dg_s'), 500, y, 900, y + 2, () => {
+      heldOk = window.HeadwayApp.ai.commitQuiet('jira status', (s) => { s.jiraStatus = { status: (s.jiraStatus && s.jiraStatus.status) || {}, at: 'drag-probe' }; });
+      midAt = state().jiraStatus && state().jiraStatus.at;
+    });
+    ok(heldOk === false && midAt !== 'drag-probe', 'a quiet write during a drag is held (nothing written mid-drag)');
+    await new Promise((r) => setTimeout(r, 30));
+    ok(state().jiraStatus && state().jiraStatus.at === 'drag-probe', '…and lands when the drag ends');
+    undo(); // the time move
+
+    // left-pane story row dropped on a collapsed feature: appended there
+    layout();
+    dragFrom(doc.querySelector('#rows .row.story[data-story="dg_a2"] .row-left'),
+      10, rowTop('#rows .row.story[data-story="dg_a2"]') + 10, 10, rowTop('#rows .row.item[data-id="' + cId + '"]') + 10);
+    ok(JSON.stringify(ids(cId)) === JSON.stringify(['dg_c1', 'dg_a2']),
+      'a story row dragged onto a collapsed feature is appended to it (' + ids(cId) + ')');
+    undo();
+    undo(); // the probe stories
+  }
+}).then(() => {
+  // ------------------------------- Sprints, story level: a story without its own dates lists under Unscheduled
+  {
+    const A = window.HeadwayApp;
+    const menu = () => [...doc.querySelectorAll('#popover .menu-list button')];
+    const setLevel = (k) => { click(doc.querySelector('#sprintView [data-spdd="level"]')); click(menu()[k]); };
+    if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+    const prev = { wps: state().meta.weeksPerSprint, scheme: state().meta.storySizeScheme };
+    const sprintNumsOf = (meta) => {
+      const nums = [];
+      for (let w = 0; w < meta.numWeeks; w++) { const n = window.RM.sprintNumForWeek(meta, w); if (nums.indexOf(n) === -1) nums.push(n); }
+      return nums;
+    };
+    A.ai.commit('sprint probe', (s) => {
+      if (!s.meta.weeksPerSprint) s.meta.weeksPerSprint = 2;
+      window.RM.setSizeScheme(s, 'fibonacci', 'story');
+      const nums = sprintNumsOf(s.meta);
+      const d1 = window.RM.sprintStartDay(s.meta, nums[1]), d2 = window.RM.sprintStartDay(s.meta, nums[2]);
+      s.items.push({ id: 'spuF', num: window.RM.nextNum(s), phaseId: s.phases[0].id, feature: 'Sprint probe F',
+        startDay: d1, durDays: 5, stories: [
+          { id: 'spuA', title: 'Probe A unscheduled', done: false, size: '' },
+          { id: 'spuB', title: 'Probe B own dates', done: false, startDay: d2, durDays: 3 },
+          { id: 'spuC', title: 'Probe C own sprint', done: false, startDay: d1, durDays: 3 },
+          { id: 'spuD', title: 'Probe D unscheduled', done: false }
+        ] });
+      s.items = window.RM.normalizeState(window.RM.clone(s)).items;
+    });
+    const meta = state().meta, nums = sprintNumsOf(meta);
+    const n1 = nums[1], n2 = nums[2];
+    const story = (id) => state().items.find(i => i.id === 'spuF').stories.find(x => x.id === id);
+    const stRow = (id) => doc.querySelector('#sprintView .spv-row[data-spst="' + id + '"]');
+    const secOf = (id) => { const r = stRow(id); return r ? r.dataset.spsec : null; };
+    A.ai.setView('sprints');
+    click(doc.querySelector('#sprintView')); // eat any stale post-drag click guard an earlier drag left
+    // feature level: the feature still lists in its own sprint
+    ok(doc.querySelector('#sprintView .spv-row[data-spid="spuF"]:not(.spv-st)').dataset.spsec === String(n1),
+      'Sprints feature level: the feature lists under its own sprint (unchanged)');
+    setLevel(1); // the Story level (its label follows the level names)
+    ok(secOf('spuA') === 'u', 'story level: a story without its own dates lists under Unscheduled (' + secOf('spuA') + ')');
+    ok(!doc.querySelector('#sprintView .spv-sec[data-spsec="' + n1 + '"] .spv-row[data-spst="spuA"]'),
+      'and NOT under its feature\'s sprint');
+    ok(secOf('spuB') === String(n2), 'a story with its own dates lists under its own first sprint');
+    ok(secOf('spuC') === String(n1), 'a story with its own dates in the feature\'s sprint stays there');
+    // sprint totals: sizing the unscheduled story moves Unscheduled's total, not the feature sprint's
+    const hd = (k) => doc.querySelector('#sprintView .spv-sec[data-spsec="' + k + '"] .spv-sechd .pr-lanect').textContent.trim();
+    const sd = (k) => doc.querySelector('#sprintView .spv-sbtn[data-spside="' + k + '"] .pr-lanect').textContent.trim();
+    const t1 = hd(String(n1)), u0 = hd('u');
+    A.ai.commit('size A', (s) => { window.RM.itemById(s, 'spuF').stories[0].size = '8'; });
+    ok(hd(String(n1)) === t1 && sd(String(n1)) === t1,
+      'the feature sprint\'s total (heading and sidebar) leaves out the unscheduled story (' + t1 + ' -> ' + hd(String(n1)) + ')');
+    ok(hd('u') !== u0 && sd('u') === hd('u'), 'Unscheduled\'s total counts it (' + u0 + ' -> ' + hd('u') + ')');
+    const drag = (row, target, y) => {
+      row.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+      target.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 60, clientY: y }));
+      window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: 60, clientY: y }));
+      click(doc.querySelector('#sprintView')); // the click a browser fires after the drag's pointerup
+    };
+    // drag A into the feature's sprint: A gets its own start there
+    drag(stRow('spuA'), doc.querySelector('#sprintView .spv-sec[data-spsec="' + n1 + '"] .spv-sechd'), 60);
+    ok(story('spuA').startDay === window.RM.sprintStartDay(meta, n1) && story('spuA').durDays != null,
+      'dropping an unscheduled story into a sprint gives it its own start there');
+    ok(secOf('spuA') === String(n1), 'and it now lists under that sprint');
+    // drag B to Unscheduled: its dates clear
+    drag(stRow('spuB'), doc.querySelector('#sprintView .spv-sec[data-spsec="u"] .spv-sechd'), 60);
+    ok(story('spuB').startDay == null && story('spuB').durDays == null, 'dropping a scheduled story into Unscheduled clears its dates');
+    ok(secOf('spuB') === 'u', 'and it lists under Unscheduled');
+    // reorder inside Unscheduled: D before B, nothing gets dates
+    drag(stRow('spuD'), stRow('spuB'), -5);
+    {
+      const ids = state().items.find(i => i.id === 'spuF').stories.map(x => x.id);
+      ok(ids.indexOf('spuD') === ids.indexOf('spuB') - 1, 'reordering inside Unscheduled moves the story (' + ids + ')');
+    }
+    ok(story('spuD').startDay == null && story('spuB').startDay == null && secOf('spuD') === 'u',
+      'and only reorders: both stay unscheduled');
+    // the story menu: no "With feature"; Move to sprint ends in Unscheduled
+    stRow('spuC').dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+    ok(!menu().some(b => /With feature/.test(b.textContent)), 'the story row menu no longer offers With feature');
+    click(menu().find(b => /Move to sprint/.test(b.textContent)));
+    ok(!menu().some(b => /With feature/.test(b.textContent)), 'nor does its Move to sprint submenu');
+    const un = menu().find(b => /Unscheduled/.test(b.textContent));
+    ok(!!un && !un.classList.contains('on'), 'the submenu offers Unscheduled (unchecked for a scheduled story)');
+    click(un);
+    ok(story('spuC').startDay == null && story('spuC').durDays == null && secOf('spuC') === 'u',
+      'Unscheduled clears the story\'s dates and lists it under Unscheduled');
+    stRow('spuC').dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+    click(menu().find(b => /Move to sprint/.test(b.textContent)));
+    const unBtn = menu().find(b => /Unscheduled/.test(b.textContent));
+    ok(!!unBtn && unBtn.classList.contains('on'), 'an unscheduled story has Unscheduled checked');
+    window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    setLevel(0);
+    A.ai.commit('drop sprint probe', (s) => {
+      s.items = s.items.filter(i => i.id !== 'spuF');
+      s.meta.weeksPerSprint = prev.wps;
+      window.RM.setSizeScheme(s, prev.scheme, 'story');
+    });
+    click(doc.querySelector('#viewTabs [data-view="planning"]'));
+  }
 }).then(() => {
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

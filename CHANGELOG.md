@@ -7,6 +7,39 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
+## Unreleased
+
+### New
+
+- **Zoom the whole window** (desktop): ⌘+ / ⌘− / ⌘0 (Ctrl on Windows) make text and graphics bigger or smaller, from 80% to 200%, for large monitors. They work while you type in a field too. The level is remembered on this machine across launches; View shows it beside Actual Size.
+- **Sync only your workstreams to Jira**: tick the workstreams you own in the Sync dialog's list, and Headway syncs just those. The choice is yours alone (stored on this machine, per project), and the Jira menu shows "Syncing: …". Epic dates still cover the whole plan.
+- **Jira status in Headway, read-only**: a status pill beside the Jira key in the detail panel, a "Jira status" column in Scoping (shown when the project has a Jira project), and optional "Key" and "Jira" columns in Planning (hidden until you add them). Statuses refresh after every sync and every few minutes while auto-sync is on.
+- **The assistant reads Excel workbooks**: attach an .xlsx or .xlsm (paperclip, drag-drop or paste) and the assistant reads every visible sheet as a table — formula results, dates, merged cells and links come through as you see them. An old .xls asks to be saved as .xlsx first.
+- **The assistant reads Jira directly** (desktop): ask about any issue, epic or JQL search your Jira login can see — status, assignee, description, links, subtasks and recent comments — and it relates linked issues back to their Headway features and stories. Read-only: it never changes Jira without a sync.
+- **Drag story bars between features**: on the Planning timeline, drag a story bar up or down to move the story to another feature; it keeps its dates. A collapsed feature accepts the drop (the story goes last), and so does dragging a story row in the left pane.
+
+### Changed
+
+- **Your Jira login only goes to its own site**: the login on this machine remembers which Jira site it is for, and Headway never sends it to a different site named by a project. When they differ (or a login saved before this has no site yet), the Jira button turns to "Jira login needs attention", auto-sync pauses with one notice, and the Jira menu, the Sync dialog and Setup → Jira offer **Use my Jira login with <site>** — one click confirms it. Editing your email or token never switches the site; Test connection says "Test and use with <site>" when it would. If you work with projects on two Jira sites, you confirm once each time you switch between them.
+- **Timeline zoom moves to ⌥⌘+ / ⌥⌘−** (Ctrl+Alt on Windows), so ⌘+ / ⌘− can zoom the window. It works on Planning and Budgeting. ⌘scroll over the timeline still zooms it.
+- **Jira is the source of truth once an issue is synced**: a sync sends only the fields you changed in Headway since the last sync, so edits made in Jira stay. Labels added in Jira are kept. Only Done is read back. The first sync after upgrading sends everything once.
+- **Issue-type changes reach Jira**: change a type's Jira mapping (Setup → Hierarchy) and a manual sync moves the linked issues to the new type. Auto-sync never changes issue types; the Jira button says when type changes are waiting.
+- **Rich formatting in Jira descriptions**: bold, italics, lists and links in descriptions, acceptance criteria and the other text fields arrive formatted in Jira, under real headings. Each synced project shows "Changes since the last sync" once after upgrading, and that sync reformats its issues.
+- **Jira sprints follow Headway's schedule**: a story without its own dates is no longer put in its feature's sprint. When an issue Headway placed in a sprint becomes unscheduled, it moves back to the backlog, but only while Jira still has it in that sprint and it is not done. An issue someone moved or placed by hand in Jira is left where it is.
+- **No presence chips on Planning rows**: the initials of others on a row no longer shift the row's columns. The toast when someone else is editing the row you picked stays.
+
+## 1.1.2 — 2026-10-07
+
+### Fixed
+
+- **GitHub Copilot on macOS and Linux**: the assistant no longer fails with “env: node: No such file or directory” when Headway is opened from the Dock or Finder. It now runs Copilot's native binary directly.
+
+## 1.1.1 — 2026-10-06
+
+### New
+
+- **GitHub Copilot as an AI provider** (desktop): Setup → Personal → AI assistant → GitHub Copilot runs the Copilot CLI on your machine, billed to your Copilot plan — `npm install -g @github/copilot`, `copilot login` once, pick `auto` or a model id. Copilot's own shell and file tools are switched off; it edits the roadmap only through Headway's tools, every edit undoable and in Version history as “you · AI”.
+
 ## 1.1.0 — 2026-09-28
 
 ### New
