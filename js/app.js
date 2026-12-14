@@ -2118,6 +2118,7 @@
         (!ownOnly && (it.stories || []).some(function (st) { return tagsHit(st.tags, tq); }));
     }
     return (it.feature || '').toLowerCase().indexOf(q) !== -1 ||
+      (it.jiraKey || '').toLowerCase().indexOf(q) !== -1 ||
       (it.epic || '').toLowerCase().indexOf(q) !== -1 ||
       (it.workstream || '').toLowerCase().indexOf(q) !== -1 ||
       tagsHit(it.tags, q) ||
@@ -2125,7 +2126,7 @@
         return RM.htmlToText(RM.scopeValue(it, c.key)).toLowerCase().indexOf(q) !== -1;
       }) ||
       (!ownOnly && (it.stories || []).some(function (st) {
-        return (st.title || '').toLowerCase().indexOf(q) !== -1 || tagsHit(st.tags, q);
+        return (st.title || '').toLowerCase().indexOf(q) !== -1 || (st.jiraKey || '').toLowerCase().indexOf(q) !== -1 || tagsHit(st.tags, q);
       }));
   }
 
@@ -2535,7 +2536,7 @@
     state.phases.forEach(function (p) {
       seq.push({ kind: 'band', phaseId: p.id });
       if (!p.collapsed) {
-        inPhase(vitems, p.id).filter(matchesFilter).forEach(function (it) {
+        inPhase(vitems, p.id).filter(function (it) { return matchesFilter(it); }).forEach(function (it) {
           seq.push({ kind: 'item', id: it.id, phaseId: p.id });
         });
       }
@@ -3871,7 +3872,7 @@
     if (!filterText) return true;
     var pq = filterText.toLowerCase();
     if (pq.charAt(0) === '#') return tagsHit(st.tags, pq.slice(1)) || matchesFilter(it, true);
-    return (st.title || '').toLowerCase().indexOf(pq) !== -1 || tagsHit(st.tags, pq) || matchesFilter(it, true);
+    return (st.title || '').toLowerCase().indexOf(pq) !== -1 || (st.jiraKey || '').toLowerCase().indexOf(pq) !== -1 || tagsHit(st.tags, pq) || matchesFilter(it, true);
   }
   // every visible story as { it, st } pairs, in document order
   function prStoryPairs(items) {
@@ -5854,7 +5855,7 @@
     var cyclic = RM.cycleMembers(state);
     var vitems = viewItemsOf(state);
     state.phases.forEach(function (p) {
-      var items = inPhase(vitems, p.id).filter(matchesFilter);
+      var items = inPhase(vitems, p.id).filter(function (it) { return matchesFilter(it); });
       var bandLane =p.description ? '<span class="band-desc" title="' + esc(RM.htmlToText(p.description)) + '">' + esc(RM.htmlToText(p.description)) + '</span>' : '';
       html.push(
         '<div class="row band" data-kind="band" data-phase="' + p.id + '">' +

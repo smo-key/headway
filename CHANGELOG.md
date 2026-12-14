@@ -7,6 +7,16 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
+## Unreleased
+
+### Improved
+
+- **Find rows by Jira key**: type a Jira key (or part of one, like HW-12) in Filter rows or Filter cards to find the feature or story linked to it.
+
+### Fixed
+
+- **Filter rows finds stories in every feature**: searching for a story's title only matched stories under the first feature of each phase; it now matches them all.
+
 ## 1.2.0 — 2026-12-14
 
 ### New

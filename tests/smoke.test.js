@@ -6558,7 +6558,8 @@ let taggedForXlsx = null;
   }
   // the row filter is debounced (120 ms), so these run from the async chain below
   const rowIdsNow = () => [...doc.querySelectorAll('#rows .row.item[data-id]')].map(r => r.dataset.id);
-  const allRows = rowIdsNow().length;
+  const allRowIds = rowIdsNow();
+  const allRows = allRowIds.length;
   const typeFilter = (v) => new Promise((res) => {
     const rf2 = doc.querySelector('#rowFilter');
     rf2.value = v;
@@ -6571,6 +6572,28 @@ let taggedForXlsx = null;
       '#alpha narrows the rows to tagged items (' + hits.length + ' of ' + allRows + ')');
     ok(!storyTagged || hits.indexOf(storyTagged.id) !== -1, 'a feature whose story carries the tag matches too');
     ok(hits.indexOf(other.id) === -1, 'an item tagged beta is filtered out by a tag-only query');
+    return typeFilter('');
+  }).then(() => {
+    // Jira keys are searchable: a feature's own key, and a story's key
+    // finds the feature the story sits under
+    const shown = allRowIds;
+    const withStory = state().items.filter((it) => !it.milestone && it.id !== other.id && (it.stories || []).length && shown.indexOf(it.id) !== -1)[0];
+    window.HeadwayApp.ai.commit('keys', (s) => {
+      window.RM.itemById(s, other.id).jiraKey = 'HWX-901';
+      window.RM.itemById(s, withStory.id).stories[0].jiraKey = 'HWX-902';
+    });
+    return typeFilter('hwx-901');
+  }).then(() => {
+    const hits0 = rowIdsNow();
+    ok(hits0.length === 1 && hits0[0] === other.id, 'a feature\'s Jira key finds it (case-insensitive) (' + hits0.length + ')');
+    return typeFilter('HWX-90');
+  }).then(() => {
+    const hits = rowIdsNow();
+    ok(hits.length === 2 && hits.indexOf(other.id) !== -1, 'a partial key matches several (' + hits.length + ')');
+    return typeFilter('HWX-902');
+  }).then(() => {
+    const hits = rowIdsNow();
+    ok(hits.length === 1 && hits[0] !== other.id, 'a story\'s Jira key finds its feature');
     return typeFilter('');
   }).then(() => {
     ok(rowIdsNow().length === allRows, 'clearing the filter restores every row');
