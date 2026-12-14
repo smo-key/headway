@@ -7,7 +7,7 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
-## Unreleased
+## 1.1.3 — 2026-12-14
 
 ### New
 
@@ -16,9 +16,10 @@ Format: short sections, bullets, one bold title per notable change —
 - **Jira status in Headway, read-only**: a status pill beside the Jira key in the detail panel, a "Jira status" column in Scoping (shown when the project has a Jira project), and optional "Key" and "Jira" columns in Planning (hidden until you add them). Statuses refresh after every sync and every few minutes while auto-sync is on.
 - **The assistant reads Excel workbooks**: attach an .xlsx or .xlsm (paperclip, drag-drop or paste) and the assistant reads every visible sheet as a table — formula results, dates, merged cells and links come through as you see them. An old .xls asks to be saved as .xlsx first.
 - **The assistant reads Jira directly** (desktop): ask about any issue, epic or JQL search your Jira login can see — status, assignee, description, links, subtasks and recent comments — and it relates linked issues back to their Headway features and stories. Read-only: it never changes Jira without a sync.
+- **Underline in text fields**: an Underline button joins Bold and Italic in every rich text editor, and ⌘U (Ctrl+U) underlines, as ⌘B and ⌘I already do. Underlines carry over to Jira.
 - **Drag story bars between features**: on the Planning timeline, drag a story bar up or down to move the story to another feature; it keeps its dates. A collapsed feature accepts the drop (the story goes last), and so does dragging a story row in the left pane.
 
-### Changed
+### Improved
 
 - **Your Jira login only goes to its own site**: the login on this machine remembers which Jira site it is for, and Headway never sends it to a different site named by a project. When they differ (or a login saved before this has no site yet), the Jira button turns to "Jira login needs attention", auto-sync pauses with one notice, and the Jira menu, the Sync dialog and Setup → Jira offer **Use my Jira login with <site>** — one click confirms it. Editing your email or token never switches the site; Test connection says "Test and use with <site>" when it would. If you work with projects on two Jira sites, you confirm once each time you switch between them.
 - **Timeline zoom moves to ⌥⌘+ / ⌥⌘−** (Ctrl+Alt on Windows), so ⌘+ / ⌘− can zoom the window. It works on Planning and Budgeting. ⌘scroll over the timeline still zooms it.
@@ -26,7 +27,12 @@ Format: short sections, bullets, one bold title per notable change —
 - **Issue-type changes reach Jira**: change a type's Jira mapping (Setup → Hierarchy) and a manual sync moves the linked issues to the new type. Auto-sync never changes issue types; the Jira button says when type changes are waiting.
 - **Rich formatting in Jira descriptions**: bold, italics, lists and links in descriptions, acceptance criteria and the other text fields arrive formatted in Jira, under real headings. Each synced project shows "Changes since the last sync" once after upgrading, and that sync reformats its issues.
 - **Jira sprints follow Headway's schedule**: a story without its own dates is no longer put in its feature's sprint. When an issue Headway placed in a sprint becomes unscheduled, it moves back to the backlog, but only while Jira still has it in that sprint and it is not done. An issue someone moved or placed by hand in Jira is left where it is.
+- **Unscheduled stories show as unscheduled**: in the Sprints view at story level, a story without its own dates lists under Unscheduled instead of its feature's sprint, and sprint totals follow. Drag it into a sprint to schedule it; "Move to sprint › Unscheduled" replaces "With feature".
 - **No presence chips on Planning rows**: the initials of others on a row no longer shift the row's columns. The toast when someone else is editing the row you picked stays.
+
+### Fixed
+
+- **Story links in the assistant**: clicking a story number such as #336 in an assistant answer now opens that story in Planning instead of saying "No feature #336".
 
 ## 1.1.2 — 2026-10-07
 
