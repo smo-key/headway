@@ -5922,9 +5922,10 @@ ok(window.__headway.saveFileName() === state().meta.title + '.xlsx',
     ok(st.startDay === window.RM.sprintStartDay(state().meta, t2) && st.durDays != null, 'the story gets its own timeline in that sprint');
     const stRow2 = doc.querySelector('#sprintView .spv-row[data-spst="' + st.id + '"]');
     stRow2.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
-    click(menu().find(b => /With feature/.test(b.textContent)));
+    click(menu().find(b => /Move to sprint/.test(b.textContent)));
+    click(menu().find(b => /Unscheduled/.test(b.textContent)));
     const st2 = state().items.find(i => i.id === stRow.dataset.spid).stories.find(s => s.id === st.id);
-    ok(st2.startDay == null, 'With feature drops the story timeline again');
+    ok(st2.startDay == null, 'Move to sprint › Unscheduled drops the story timeline again');
     click(doc.querySelector('#sprintView [data-spdd="level"]'));
     click(menu().find(b => /Feature/.test(b.textContent)));
   }
@@ -7242,6 +7243,103 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
       'a story row dragged onto a collapsed feature is appended to it (' + ids(cId) + ')');
     undo();
     undo(); // the probe stories
+  }
+}).then(() => {
+  // ------------------------------- Sprints, story level: a story without its own dates lists under Unscheduled
+  {
+    const A = window.HeadwayApp;
+    const menu = () => [...doc.querySelectorAll('#popover .menu-list button')];
+    const setLevel = (k) => { click(doc.querySelector('#sprintView [data-spdd="level"]')); click(menu()[k]); };
+    if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+    const prev = { wps: state().meta.weeksPerSprint, scheme: state().meta.storySizeScheme };
+    const sprintNumsOf = (meta) => {
+      const nums = [];
+      for (let w = 0; w < meta.numWeeks; w++) { const n = window.RM.sprintNumForWeek(meta, w); if (nums.indexOf(n) === -1) nums.push(n); }
+      return nums;
+    };
+    A.ai.commit('sprint probe', (s) => {
+      if (!s.meta.weeksPerSprint) s.meta.weeksPerSprint = 2;
+      window.RM.setSizeScheme(s, 'fibonacci', 'story');
+      const nums = sprintNumsOf(s.meta);
+      const d1 = window.RM.sprintStartDay(s.meta, nums[1]), d2 = window.RM.sprintStartDay(s.meta, nums[2]);
+      s.items.push({ id: 'spuF', num: window.RM.nextNum(s), phaseId: s.phases[0].id, feature: 'Sprint probe F',
+        startDay: d1, durDays: 5, stories: [
+          { id: 'spuA', title: 'Probe A unscheduled', done: false, size: '' },
+          { id: 'spuB', title: 'Probe B own dates', done: false, startDay: d2, durDays: 3 },
+          { id: 'spuC', title: 'Probe C own sprint', done: false, startDay: d1, durDays: 3 },
+          { id: 'spuD', title: 'Probe D unscheduled', done: false }
+        ] });
+      s.items = window.RM.normalizeState(window.RM.clone(s)).items;
+    });
+    const meta = state().meta, nums = sprintNumsOf(meta);
+    const n1 = nums[1], n2 = nums[2];
+    const story = (id) => state().items.find(i => i.id === 'spuF').stories.find(x => x.id === id);
+    const stRow = (id) => doc.querySelector('#sprintView .spv-row[data-spst="' + id + '"]');
+    const secOf = (id) => { const r = stRow(id); return r ? r.dataset.spsec : null; };
+    A.ai.setView('sprints');
+    click(doc.querySelector('#sprintView')); // eat any stale post-drag click guard an earlier drag left
+    // feature level: the feature still lists in its own sprint
+    ok(doc.querySelector('#sprintView .spv-row[data-spid="spuF"]:not(.spv-st)').dataset.spsec === String(n1),
+      'Sprints feature level: the feature lists under its own sprint (unchanged)');
+    setLevel(1); // the Story level (its label follows the level names)
+    ok(secOf('spuA') === 'u', 'story level: a story without its own dates lists under Unscheduled (' + secOf('spuA') + ')');
+    ok(!doc.querySelector('#sprintView .spv-sec[data-spsec="' + n1 + '"] .spv-row[data-spst="spuA"]'),
+      'and NOT under its feature\'s sprint');
+    ok(secOf('spuB') === String(n2), 'a story with its own dates lists under its own first sprint');
+    ok(secOf('spuC') === String(n1), 'a story with its own dates in the feature\'s sprint stays there');
+    // sprint totals: sizing the unscheduled story moves Unscheduled's total, not the feature sprint's
+    const hd = (k) => doc.querySelector('#sprintView .spv-sec[data-spsec="' + k + '"] .spv-sechd .pr-lanect').textContent.trim();
+    const sd = (k) => doc.querySelector('#sprintView .spv-sbtn[data-spside="' + k + '"] .pr-lanect').textContent.trim();
+    const t1 = hd(String(n1)), u0 = hd('u');
+    A.ai.commit('size A', (s) => { window.RM.itemById(s, 'spuF').stories[0].size = '8'; });
+    ok(hd(String(n1)) === t1 && sd(String(n1)) === t1,
+      'the feature sprint\'s total (heading and sidebar) leaves out the unscheduled story (' + t1 + ' -> ' + hd(String(n1)) + ')');
+    ok(hd('u') !== u0 && sd('u') === hd('u'), 'Unscheduled\'s total counts it (' + u0 + ' -> ' + hd('u') + ')');
+    const drag = (row, target, y) => {
+      row.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+      target.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 60, clientY: y }));
+      window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: 60, clientY: y }));
+      click(doc.querySelector('#sprintView')); // the click a browser fires after the drag's pointerup
+    };
+    // drag A into the feature's sprint: A gets its own start there
+    drag(stRow('spuA'), doc.querySelector('#sprintView .spv-sec[data-spsec="' + n1 + '"] .spv-sechd'), 60);
+    ok(story('spuA').startDay === window.RM.sprintStartDay(meta, n1) && story('spuA').durDays != null,
+      'dropping an unscheduled story into a sprint gives it its own start there');
+    ok(secOf('spuA') === String(n1), 'and it now lists under that sprint');
+    // drag B to Unscheduled: its dates clear
+    drag(stRow('spuB'), doc.querySelector('#sprintView .spv-sec[data-spsec="u"] .spv-sechd'), 60);
+    ok(story('spuB').startDay == null && story('spuB').durDays == null, 'dropping a scheduled story into Unscheduled clears its dates');
+    ok(secOf('spuB') === 'u', 'and it lists under Unscheduled');
+    // reorder inside Unscheduled: D before B, nothing gets dates
+    drag(stRow('spuD'), stRow('spuB'), -5);
+    {
+      const ids = state().items.find(i => i.id === 'spuF').stories.map(x => x.id);
+      ok(ids.indexOf('spuD') === ids.indexOf('spuB') - 1, 'reordering inside Unscheduled moves the story (' + ids + ')');
+    }
+    ok(story('spuD').startDay == null && story('spuB').startDay == null && secOf('spuD') === 'u',
+      'and only reorders: both stay unscheduled');
+    // the story menu: no "With feature"; Move to sprint ends in Unscheduled
+    stRow('spuC').dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+    ok(!menu().some(b => /With feature/.test(b.textContent)), 'the story row menu no longer offers With feature');
+    click(menu().find(b => /Move to sprint/.test(b.textContent)));
+    ok(!menu().some(b => /With feature/.test(b.textContent)), 'nor does its Move to sprint submenu');
+    const un = menu().find(b => /Unscheduled/.test(b.textContent));
+    ok(!!un && !un.classList.contains('on'), 'the submenu offers Unscheduled (unchecked for a scheduled story)');
+    click(un);
+    ok(story('spuC').startDay == null && story('spuC').durDays == null && secOf('spuC') === 'u',
+      'Unscheduled clears the story\'s dates and lists it under Unscheduled');
+    stRow('spuC').dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+    click(menu().find(b => /Move to sprint/.test(b.textContent)));
+    const unBtn = menu().find(b => /Unscheduled/.test(b.textContent));
+    ok(!!unBtn && unBtn.classList.contains('on'), 'an unscheduled story has Unscheduled checked');
+    window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    setLevel(0);
+    A.ai.commit('drop sprint probe', (s) => {
+      s.items = s.items.filter(i => i.id !== 'spuF');
+      s.meta.weeksPerSprint = prev.wps;
+      window.RM.setSizeScheme(s, prev.scheme, 'story');
+    });
+    click(doc.querySelector('#viewTabs [data-view="planning"]'));
   }
 }).then(() => {
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
