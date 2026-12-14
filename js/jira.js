@@ -1907,14 +1907,19 @@
     var c = JR.loadCreds();
     return !!(c.email && c.token);
   };
-  // login from this machine + site from the document (older setups kept the
-  // site with the login; that still works as a fallback)
-  // the host part of a site, for comparing: no scheme, path, :443, case or trailing dot
+  // the host part of a site, for comparing: no scheme, path, :443, case or
+  // trailing dot — and '' when the result is not a plain host name (letters, digits, hyphens,
+  // dots, an optional :port): whitespace and backslashes are refused up front,
+  // since a browser reads "evil.com\@x.net" as evil.com
+  JR.HOST_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$/;
   JR.siteHost = function (site) {
-    var u = JR.siteUrl(site);
-    var m = /^https?:\/\/([^\/?#]*)/i.exec(u);
-    return (m ? m[1] : u).toLowerCase().replace(/^[^@]*@/, '').replace(/:443$/, '').replace(/\.$/, '');
+    var raw = String(site == null ? '' : site).trim();
+    if (!raw || /[\s\\]/.test(raw)) return '';
+    var m = /^https?:\/\/([^\/?#]*)/i.exec(JR.siteUrl(raw));
+    var h = (m ? m[1] : '').toLowerCase().replace(/^[^@]*@/, '').replace(/:443$/, '').replace(/\.$/, '');
+    return JR.HOST_RE.test(h) ? h : '';
   };
+  JR.invalidSiteMsg = function (raw) { return 'The project\'s Jira site isn\'t a valid address: ' + JSON.stringify(String(raw)); };
   // The login on this machine, for the site it was saved with. The login
   // goes only to that site: a document naming another site (or a login saved
   // before logins kept their site) gets no email, token or site — and an
@@ -1925,18 +1930,19 @@
     var email = c.email || '', token = c.token || '';
     if (!email || !token) return { site: JR.siteUrl(c.site || docSite), email: email, token: token };
     var none = { site: '', email: '', token: '' };
-    var dh = JR.siteHost(docSite);
+    if (String(docSite).trim() && !JR.siteHost(docSite)) { none.error = JR.invalidSiteMsg(docSite); return none; }
+    var dh = JR.siteHost(docSite), lh = JR.siteHost(c.site);
     var fix = '“' + JR.BIND_LABEL + ' ' + dh + '” (Jira menu, Sync dialog or Setup → Jira)';
-    if (!c.site) {
+    if (!lh) {
       none.error = 'Your Jira login on this machine is not tied to a Jira site yet — ' +
         (dh ? 'choose ' + fix : 'enter the site in Setup → Jira and press Test and use');
       return none;
     }
-    if (dh && dh !== JR.siteHost(c.site)) {
-      none.error = 'This project points at ' + dh + ' but your Jira login is for ' + JR.siteHost(c.site) + ' — choose ' + fix + ' to switch it';
+    if (dh && dh !== lh) {
+      none.error = 'This project points at ' + dh + ' but your Jira login is for ' + lh + ' — choose ' + fix + ' to switch it';
       return none;
     }
-    return { site: JR.siteUrl(c.site), email: email, token: token };
+    return { site: 'https://' + lh, email: email, token: token };
   };
   JR.BIND_LABEL = 'Use my Jira login with';
   // why this machine's login will not be used for this project, or null
@@ -1947,9 +1953,11 @@
   };
   // the explicit, one-click confirm: tie this machine's login to the
   // document's host (https). Only ever called from a button the user clicked.
-  JR.bindLogin = function (state) {
+  // expectedHost = the host the clicked button showed: a project whose site
+  // changed since then binds nothing (the caller redraws with the new host)
+  JR.bindLogin = function (state, expectedHost) {
     var h = JR.bindHost(state);
-    if (!h) return null;
+    if (!h || !expectedHost || h !== expectedHost) { JR.refreshStatus(); return null; }
     var c = JR.loadCreds();
     c.site = 'https://' + h;
     JR.saveCreds(c);
@@ -2293,13 +2301,12 @@
     var detail = st.kind === 'off' || st.kind === 'busy' ? st.label
       : st.label + ' · ' + st.linked + ' of ' + st.total + ' features linked';
     var lastLine = st.lastSync && st.kind !== 'busy' ? 'Last sync ' + ago(st.lastSync) + (st.last ? ': ' + st.last : '') : '';
-    var stNow = A.ai.state();
     A.openDropdown(anchor, [
       { label: esc(detail), disabled: true },
       st.problem ? { label: esc(st.problem), disabled: true } : null,
       st.problem && st.bindHost ? { icon: 'link', label: esc(JR.BIND_LABEL + ' ' + st.bindHost), fn: function () {
-        JR.bindLogin(stNow);
-        A.toast('Your Jira login is now used with ' + st.bindHost);
+        if (JR.bindLogin(A.ai.state(), st.bindHost)) A.toast('Your Jira login is now used with ' + st.bindHost);
+        else A.toast('The project’s Jira site changed — open the Jira menu again', 'err');
       } } : null,
       st.ws ? { label: esc('Syncing: ' + st.ws.join(', ')), disabled: true } : null,
       lastLine ? { label: esc(lastLine), disabled: true } : null,
@@ -2321,14 +2328,18 @@
     var bound = JR.siteHost(c.site), prob = JR.loginProblem(st), bh = JR.bindHost(st);
     return '<div class="m-hint" id="jrLoginSite">' + (bound ? 'Your login is for ' + esc(bound) + '.' : 'Your login is not tied to a site yet.') + '</div>' +
       (prob ? '<div class="m-hint jr-warn"><i data-lucide="triangle-alert"></i> ' + esc(prob) +
-        (bh ? ' <button id="jrBind">' + esc(JR.BIND_LABEL + ' ' + bh) + '</button>' : '') + '</div>' : '');
+        (bh ? ' <button id="jrBind" data-host="' + esc(bh) + '">' + esc(JR.BIND_LABEL + ' ' + bh) + '</button>' : '') + '</div>' : '');
   }
   // Test connection never sends the login to another host silently: the
   // button names the switch ("Test and use with <host>") when the site field
   // is not the login's host
-  function testLabel(fieldSite) {
+  function testHost(fieldSite) {
     var fh = JR.siteHost(fieldSite), bh = JR.siteHost(JR.loadCreds().site);
-    return fh && fh !== bh ? 'Test and use with ' + fh : 'Test connection';
+    return fh && fh !== bh ? fh : '';
+  }
+  function testLabel(fieldSite) {
+    var h = testHost(fieldSite);
+    return h ? 'Test and use with ' + h : 'Test connection';
   }
   JR.settingsHtml = function () {
     var st = app().ai.state();
@@ -2348,7 +2359,7 @@
       '<div class="m-hint">Kept in this app’s local storage on this computer and never written to the roadmap file, so nobody who opens the file sees it. Create a token at id.atlassian.com → Security → API tokens.' +
       (desktop ? '' : ' Jira Cloud blocks browser calls; syncing works from the desktop app.') + '</div>' +
       loginSiteHtml(st, c) +
-      '<div class="p-row" style="margin-top:8px"><button id="jrTest">' + esc(testLabel(d.site || c.site)) + '</button><span id="jrTestOut" class="m-hint" style="margin:0 0 0 10px"></span></div>' +
+      '<div class="p-row" style="margin-top:8px"><button id="jrTest" data-host="' + esc(testHost(d.site || c.site)) + '">' + esc(testLabel(d.site || c.site)) + '</button><span id="jrTestOut" class="m-hint" style="margin:0 0 0 10px"></span></div>' +
       '<h2 style="margin-top:22px">Project (shared in the file) <span class="su-pill jr-saved">Saved in this project</span></h2>' +
       '<div class="m-sec"><label>Site</label>' + inp('jrSite', d.site || c.site, 'your-team.atlassian.net') + '</div>' +
       '<div class="p-grid2">' +
@@ -2404,13 +2415,19 @@
     function creds() {
       return { email: $('#jrEmail').value.trim(), token: $('#jrToken').value.trim(), site: JR.loadCreds().site || '' };
     }
-    $('#jrSite').addEventListener('input', function () { $('#jrTest').textContent = testLabel($('#jrSite').value); });
+    // the Test button shows (and data-host holds) the host a click would switch to
+    function relabelTest() {
+      var b = $('#jrTest'), v = $('#jrSite').value;
+      b.textContent = testLabel(v);
+      b.setAttribute('data-host', testHost(v));
+    }
+    $('#jrSite').addEventListener('input', relabelTest);
     var bindBtn = $('#jrBind');
     if (bindBtn) bindBtn.addEventListener('click', function () {
       var A = app();
-      var h = JR.bindHost(A.ai.state());
-      JR.bindLogin(A.ai.state());
-      if (A.toast) A.toast('Your Jira login is now used with ' + h);
+      var h = bindBtn.getAttribute('data-host');
+      var done = JR.bindLogin(A.ai.state(), h);
+      if (A.toast) A.toast(done ? 'Your Jira login is now used with ' + h : 'The project’s Jira site changed — check it and try again', done ? undefined : 'err');
       A.openSetup('jira');
     });
     ['#jrEmail', '#jrToken'].forEach(function (sel) {
@@ -2446,13 +2463,18 @@
     $('#jrTest').addEventListener('click', function () {
       var out = $('#jrTestOut');
       var c = creds();
-      var fh = JR.siteHost($('#jrSite').value), bh = JR.siteHost(c.site);
+      var raw = $('#jrSite').value.trim();
+      var fh = JR.siteHost(raw), bh = JR.siteHost(c.site);
+      if (raw && !fh) { out.textContent = JR.invalidSiteMsg(raw); return; } // no request to a malformed address
       var target = fh || bh;
       if (!target || !c.email || !c.token) { out.textContent = 'Fill in site, email and token first'; return; }
-      // the button read "Test and use with <host>": the click is the consent
-      if (target !== bh) c.site = 'https://' + target;
+      if (target !== bh) {
+        // only the host the button showed ("Test and use with <host>"): the click is the consent
+        if ($('#jrTest').getAttribute('data-host') !== target) { relabelTest(); out.textContent = 'The site changed — check the button and press it again'; return; }
+        c.site = 'https://' + target;
+      }
       JR.saveCreds(c);
-      $('#jrTest').textContent = testLabel($('#jrSite').value);
+      relabelTest();
       var ls = $('#jrLoginSite');
       if (ls) ls.textContent = 'Your login is for ' + target + '.';
       var full = { site: JR.siteUrl(c.site), email: c.email, token: c.token };
@@ -2533,10 +2555,10 @@
         (bh ? '<button data-m="bind" class="primary">' + esc(JR.BIND_LABEL + ' ' + bh) + '</button>' : '')), function (host) {
         var bb = host.querySelector('[data-m=bind]');
         if (bb) bb.onclick = function () {
-          JR.bindLogin(A.ai.state());
+          var done = JR.bindLogin(A.ai.state(), bh);
           A.closeModal();
-          A.toast('Your Jira login is now used with ' + bh);
-          JR.syncModal();
+          A.toast(done ? 'Your Jira login is now used with ' + bh : 'The project’s Jira site changed — check it and try again', done ? undefined : 'err');
+          JR.syncModal(); // the next step, or the dialog again with the new site
         };
         host.querySelector('[data-m=x]').onclick = A.closeModal;
         host.querySelector('[data-m=x2]').onclick = A.closeModal;

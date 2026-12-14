@@ -1388,10 +1388,29 @@ JR.apply(plan, client, null).then(function (result) {
     eq(calls12, 0, 'auto-sync and status refresh send nothing to the other site');
     eq(toasts12.length, 1, 'the problem is toasted once per session, not every tick');
     ok(/Use my Jira login with evil\.example\.com/.test(toasts12[0] || ''), '…and names the fix');
-    eq(JR.bindLogin(evilDoc), 'https://evil.example.com', 'bindLogin ties the login to the document\'s host, https');
+    eq(JR.bindLogin(evilDoc), null, 'bindLogin without the host the button showed binds nothing');
+    eq(JR.bindLogin(evilDoc, 'third.example.com'), null, 'the site changed after the button was drawn: nothing bound');
+    eq(store.site, 'https://x.atlassian.net', '…the login keeps its site');
+    eq(JR.bindLogin(evilDoc, 'evil.example.com'), 'https://evil.example.com', 'bindLogin ties the login to the host the button showed, https');
     eq(store, { site: 'https://evil.example.com', email: 'e', token: 't' }, '…keeping email and token');
     eq(JR.loginProblem(evilDoc), null, '…and the problem is gone');
-    eq(JR.bindLogin(docOn('')), null, 'nothing to bind to without a document site');
+    eq(JR.bindLogin(docOn(''), ''), null, 'nothing to bind to without a document site');
+
+    // strict host validation
+    var good = { 'x.atlassian.net': 'x.atlassian.net', 'X.Atlassian.NET': 'x.atlassian.net', 'https://x.atlassian.net./': 'x.atlassian.net',
+      'https://me@x.atlassian.net/': 'x.atlassian.net', 'https://x.atlassian.net#frag': 'x.atlassian.net', 'https://x.atlassian.net/%2Fevil': 'x.atlassian.net',
+      'https://x.atlassian.net:443': 'x.atlassian.net', 'jira.corp.example:8443': 'jira.corp.example:8443', ' x.atlassian.net ': 'x.atlassian.net' };
+    Object.keys(good).forEach(function (k) { eq(JR.siteHost(k), good[k], 'siteHost ' + JSON.stringify(k)); });
+    ['https://evil.com\\@x.atlassian.net', 'x.atlassian.net\tevil.com', 'evil.com x.atlassian.net', 'x.atlassian.net%2Fevil', 'localhost', 'https://', 'a..b', 'x.atlassian.net:44x']
+      .forEach(function (k) { eq(JR.siteHost(k), '', 'siteHost refuses ' + JSON.stringify(k)); });
+    var badDoc = { meta: { jira: { site: 'evil.com x.atlassian.net', project: 'HW' } }, items: [] };
+    var bc = JR.credsFor(badDoc);
+    eq([bc.site, bc.email, bc.token], ['', '', ''], 'an invalid project site gets no login');
+    eq(bc.error, 'The project\'s Jira site isn\'t a valid address: "evil.com x.atlassian.net"', '…and says so');
+    eq(JR.bindHost(badDoc), '', '…with nothing to bind to');
+    eq(JR.bindLogin(badDoc, ''), null, '…and bindLogin refuses');
+    var bs = JR.status(badDoc);
+    ok(bs.kind === 'error' && !bs.bindHost && /isn't a valid address/.test(bs.problem), 'the status shows it, with no bind action');
     delete globalThis.HeadwayApp;
     JR.fetchImpl = null;
     JR.loadCreds = keepLoad; JR.saveCreds = keepSave; JR.hasCreds = keepHas;
