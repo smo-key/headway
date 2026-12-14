@@ -215,10 +215,17 @@ on Planning.
 - Optional (hidden by default) "Jira status" and "Jira key" columns in Planning.
 
 **Controller rulings**
-- **Storage:** `meta.jira.status[KEY] = { n: <status name>, c: 'new'|'indeterminate'|'done' }`
-  (Jira's statusCategory key), plus `meta.jira.statusAt` (ISO time). It is in the
-  document, so teammates without a Jira login see it. It is written only when
-  something changed, and **never** as an undo step. The sync fingerprint ignores it.
+- **Storage (final-review ruling):** its own top-level key,
+  `state.jiraStatus = { status: { KEY: { n: <status name>, c: 'new'|'indeterminate'|'done' } }, at: <ISO time> }`
+  (`c` is Jira's statusCategory key). It is one of `RMBundle.META_KEYS`, so in a shared
+  bundle it is a field of the meta shard with its own stamp: a status write never
+  restamps `meta`, and an idle machine's 5-minute refresh cannot wipe a colleague's
+  meta edits or `meta.jira.sent` records. Loading a document that still has
+  `meta.jira.status` / `statusAt` moves them into `jiraStatus` (`RM.normalizeState`).
+  It is in the document, so teammates without a Jira login see it. It is written only
+  when something changed, and **never** as an undo step (undo/redo carry it, and
+  `meta.jira.sent`, across the snapshot swap). The quiet write waits while a drag runs
+  or a field is being edited, and the next refresh tries again. The sync fingerprint ignores it.
 - **Refresh:** every sync (discovery already reads status), plus a status-only
   refresh on the auto-sync tick (every 5 min while auto-sync is on and Jira is
   set up), even when there is nothing to push. It uses `POST /rest/api/3/search/jql`

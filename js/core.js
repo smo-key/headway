@@ -2321,6 +2321,26 @@
       });
     }
     state.epicJira = epicJira;
+    // Jira statuses (read-only, js/jira.js) live in their own top-level key
+    // so they merge on their own in a shared bundle: { status: { KEY: { n, c } }, at }.
+    // Older documents kept them in meta.jira.status / statusAt: move them.
+    var mj = m.jira && typeof m.jira === 'object' ? m.jira : null;
+    var js = state.jiraStatus && typeof state.jiraStatus === 'object' && !Array.isArray(state.jiraStatus) ? state.jiraStatus : null;
+    if (mj && ('status' in mj || 'statusAt' in mj)) {
+      if (!js && mj.status && typeof mj.status === 'object') js = { status: mj.status, at: mj.statusAt };
+      delete mj.status;
+      delete mj.statusAt;
+    }
+    if (js) {
+      var jsMap = {};
+      if (js.status && typeof js.status === 'object') {
+        Object.keys(js.status).sort().forEach(function (k) {
+          var v = js.status[k];
+          if (v && typeof v === 'object' && v.n) jsMap[k] = { n: String(v.n), c: String(v.c || 'new') };
+        });
+      }
+      state.jiraStatus = { status: jsMap, at: typeof js.at === 'string' ? js.at : '' };
+    } else delete state.jiraStatus;
     // seed default colors/icons for well-known workstreams and epics
     state.items.forEach(function (it) {
       var w = it.workstream;

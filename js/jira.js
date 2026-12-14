@@ -830,7 +830,8 @@
     for (var l = 0; l < 4; l++) lanes.push(next());
     return Promise.all(lanes).then(function () { return out; });
   };
-  // ---- Jira status, read-only in Headway (meta.jira.status[KEY] = { n, c })
+  // ---- Jira status, read-only in Headway (state.jiraStatus = { status: { KEY: { n, c } }, at }:
+  // its own top-level key, so it merges apart from meta in a shared bundle)
   // every feature and story key in the document — the filter does not apply
   JR.linkedKeys = function (state) {
     var out = [];
@@ -873,7 +874,7 @@
   // (null drops it), the rest keep theirs, unlinked keys fall away. Sorted,
   // so reordering rows never reads as a change.
   JR.mergeStatuses = function (state, fresh) {
-    var old = (state.meta.jira && state.meta.jira.status) || {}, out = {};
+    var old = (state.jiraStatus && state.jiraStatus.status) || {}, out = {};
     JR.linkedKeys(state).sort().forEach(function (k) {
       var v = Object.prototype.hasOwnProperty.call(fresh, k) ? fresh[k] : old[k];
       if (v) out[k] = { n: v.n, c: v.c };
@@ -892,11 +893,9 @@
   // write the merged map into s only when it changed; true when it did
   JR.writeStatuses = function (s, fresh) {
     var next = JR.mergeStatuses(s, fresh);
-    var j = s.meta.jira || {};
-    if (JSON.stringify(next) === JSON.stringify(j.status || {})) return false;
-    s.meta.jira = j;
-    j.status = next;
-    j.statusAt = new Date().toISOString();
+    var cur = (s.jiraStatus && s.jiraStatus.status) || {};
+    if (JSON.stringify(next) === JSON.stringify(cur)) return false;
+    s.jiraStatus = { status: next, at: new Date().toISOString() };
     return true;
   };
   // the read-only pill: name, colored by category; '' without a status
@@ -1809,10 +1808,11 @@
     if (!A.ai.hasDoc()) return false;
     var cur = A.ai.state();
     if (cur.meta.title !== title) return false;
-    var j = cur.meta.jira || {};
-    if (JSON.stringify(JR.mergeStatuses(cur, fresh)) === JSON.stringify(j.status || {})) return false;
-    A.ai.commitQuiet('jira status', function (s) { JR.writeStatuses(s, fresh); });
-    return true;
+    var was = (cur.jiraStatus && cur.jiraStatus.status) || {};
+    if (JSON.stringify(JR.mergeStatuses(cur, fresh)) === JSON.stringify(was)) return false;
+    // the app refuses while a field is edited or a drag runs: not stored,
+    // so the next tick tries again
+    return A.ai.commitQuiet('jira status', function (s) { JR.writeStatuses(s, fresh); }) !== false;
   }
   // after a sync committed: discovery read the statuses before anything was
   // applied, so read the linked keys once more (auto-sync on or off). A

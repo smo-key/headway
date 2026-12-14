@@ -373,7 +373,7 @@ console.log('— jira sync tool');
     ok(calls.some(function (c) { return /PUT \/rest\/api\/3\/issue\/HW-1/.test(c); }), 'linked issue updated in Jira');
     eq(res.workstreams, 'all', 'the result names the workstream scope');
     eq(calls.filter(function (c) { return /search\/jql/.test(c); }).length, 1, 'statuses are read once after the sync committed');
-    var stat = (st.jiraStatus && st.jiraStatus.status) || (st.meta.jira.status) || {};
+    var stat = (st.jiraStatus && st.jiraStatus.status) || {};
     eq(stat['HW-10'], { n: 'In Review', c: 'indeterminate' }, '…and the fresh statuses land (the new key too)');
     eq(A.quiet, ['jira status'], '…through the quiet commit');
     eq(st.meta.jira.lastCounts && st.meta.jira.lastCounts.created, 2, 'an AI sync records lastCounts too');

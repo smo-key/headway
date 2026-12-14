@@ -773,13 +773,26 @@
       });
   }
   // what commitQuiet wrote is never undone: the Jira statuses ride across
-  // an undo/redo snapshot swap
+  // an undo/redo snapshot swap. So do the last-sent records (meta.jira.sent):
+  // they describe what Jira holds, and an undo across a sync must not make
+  // the next sync re-send what Jira already has (or overwrite its edits).
+  // a field is being edited: a focused input / textarea / select or rich
+  // editor, or anything focused in the detail panel
+  function fieldBusy() {
+    var ae = document.activeElement;
+    if (!ae || ae === document.body) return false;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable) return true;
+    if (ae.closest && ae.closest('[contenteditable="true"]')) return true;
+    var panel = document.getElementById('panel');
+    return !!(panel && panel.contains(ae));
+  }
   function keepQuiet(next) {
+    if (state.jiraStatus) next.jiraStatus = RM.clone(state.jiraStatus);
     var j = state.meta.jira;
-    if (!j || !j.status) return next;
-    next.meta.jira = next.meta.jira || {};
-    next.meta.jira.status = j.status;
-    next.meta.jira.statusAt = j.statusAt;
+    if (j && j.sent) {
+      next.meta.jira = next.meta.jira || {};
+      next.meta.jira.sent = RM.clone(j.sent);
+    }
     return next;
   }
   function undo() {
@@ -2756,8 +2769,8 @@
 
   // the read-only Jira status pill for a key ('' without a key or a status)
   function jiraPill(key) {
-    var j = state.meta.jira || {};
-    return key && j.status && window.HeadwayJira ? HeadwayJira.statusPillHtml(j.status[key], j.statusAt) : '';
+    var js = state.jiraStatus;
+    return key && js && js.status && window.HeadwayJira ? HeadwayJira.statusPillHtml(js.status[key], js.at) : '';
   }
 
   function riskValueLabel(v, kind) {
@@ -9681,6 +9694,9 @@
     if (d.kind === 'port') { $('#tempLink').setAttribute('hidden', ''); }
     if (d.kind === 'strow' || d.kind === 'stbar') clearStoryDrop(d);
     dragConsumedClick = !!d.moved;
+    // a story bar mid-drag (either axis) is .dragging and may sit off its
+    // dates: draw it back where it belongs
+    if (d.kind === 'stbar' && d.moved) render();
   });
 
   function daysFromDx(dx) { return Math.round(dx / dayPx()); }
@@ -14556,11 +14572,15 @@
         try { commit(label, mutate); } finally { aiActor = false; }
       },
       // a write that is saved but never an undo step or a history entry
-      // (Jira statuses read back from Jira); label names it for the reader
+      // (Jira statuses read back from Jira); label names it for the reader.
+      // It re-renders, so it waits (returns false, writes nothing) while a
+      // drag runs or a field is being edited — the caller retries later.
       commitQuiet: function (label, mutate) {
-        if (readOnly || wz || !state) return;
+        if (readOnly || wz || !state) return false;
+        if (drag || fieldBusy()) return false;
         mutate(state);
         afterChange();
+        return true;
       },
       // Auto timeline for one phase (id or name), or every real phase when
       // none is given; returns the number of changes
@@ -14610,11 +14630,17 @@
         render();
         return true;
       },
+      // a feature or a story number (one pool): select it where it is
+      // visible, its feature expanded for a story, scrolled into view
       selectNum: function (num) {
-        var it = RM.itemByNum(state, num);
-        if (!it) return false;
+        var ref = RM.byNum(state, num);
+        if (!ref) return false;
         if (view !== 'planning' && view !== 'scoping') { view = 'planning'; saveLocal(); }
-        select(it.id, true);
+        if (ref.kind === 'feature') { select(ref.it.id, true); return true; }
+        expanded[ref.it.id] = true;
+        selectStory(ref.it.id, ref.st.id);
+        var row = rowsEl.querySelector('.row.story[data-story="' + ref.st.id + '"]') || rowsEl.querySelector('.row[data-id="' + ref.it.id + '"]');
+        if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' });
         return true;
       },
       openSettings: function () {
@@ -14681,6 +14707,15 @@
       if (e.shiftKey && window.HeadwayDesktop) saveAsProject(); else $('#btnSave').click();
       return;
     }
+    // ⌘+ / ⌘− / ⌘0 (Ctrl on other platforms, numpad too) zoom the whole
+    // desktop window, in any view and while typing (like ⌘S); a browser
+    // keeps its own page zoom. Never while a dialog is open.
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && window.__TAURI__ && window.HeadwayDesktop && modalHost.hidden) {
+      var aIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
+      var aOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
+      var aReset = e.key === '0' || e.code === 'Numpad0';
+      if (aIn || aOut || aReset) { e.preventDefault(); window.HeadwayDesktop.zoomStep(aIn ? 1 : aOut ? -1 : 0); return; }
+    }
     if (inField) return;
     var mod = e.metaKey || e.ctrlKey;
     // [ and ] fold the left pane / the right panel (never while typing — above)
@@ -14696,17 +14731,10 @@
       return;
     }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-    // ⌘+ / ⌘− / ⌘0 (Ctrl on other platforms, numpad too) zoom the whole
-    // desktop window, in any view; a browser keeps its own page zoom.
-    // ⌥⌘+ / ⌥⌘− zoom the Planning timeline — with ⌥ held e.key is a
-    // symbol, so go by e.code. Never while a dialog is open.
-    if (mod && !e.altKey && window.__TAURI__ && window.HeadwayDesktop && modalHost.hidden) {
-      var aIn = e.key === '=' || e.key === '+' || e.code === 'NumpadAdd';
-      var aOut = e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract';
-      var aReset = e.key === '0' || e.code === 'Numpad0';
-      if (aIn || aOut || aReset) { e.preventDefault(); window.HeadwayDesktop.zoomStep(aIn ? 1 : aOut ? -1 : 0); return; }
-    }
-    if (mod && e.altKey && view === 'planning' && modalHost.hidden) {
+    // ⌥⌘+ / ⌥⌘− zoom the timeline (Planning and Budgeting, as the menu) —
+    // with ⌥ held e.key is a symbol, so go by e.code. Never while a dialog
+    // is open. (Window zoom, ⌘+ / ⌘− / ⌘0, is handled above the field check.)
+    if (mod && e.altKey && (view === 'planning' || view === 'budget') && modalHost.hidden) {
       var zIn = e.code === 'Equal' || e.code === 'NumpadAdd';
       var zOut = e.code === 'Minus' || e.code === 'NumpadSubtract';
       if (zIn || zOut) { e.preventDefault(); zoomBy(zIn ? 1.2 : 1 / 1.2); return; }
@@ -15146,7 +15174,7 @@
         peerByItem: RM.clone(peerByItem), presenceOn: presenceOn,
         pendingHistory: pendingHistory.length, renderCount: renderCount, userId: readUser().id || null,
         flushing: flushing, planGone: planGone, detached: detached, deferred: deferredExternal.length,
-        weekPx: weekPx, view: view,
+        weekPx: weekPx, view: view, selectedId: selectedId, selStory: selStory, expanded: RM.clone(expanded),
         localAt: RM.clone(localAt), lastEnv: RM.clone(lastEnv) };
     },
     releaseNotesFor: releaseNotesFor,

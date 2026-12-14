@@ -310,6 +310,50 @@ async function main() {
   eq(b.HD.bundleDir(), DIR, 'the folder already carries that name: not renamed');
   ok(await until(() => JSON.parse(tauri.files.get(PROJ + '/headway.json')).title === 'Shared Title'), '…only headway.json\'s title is rewritten');
 
+  section('a Jira status write never touches the meta field: colleagues\' meta edits survive it');
+  {
+    const metaPath = DIR + '/plans/' + pid + '/meta.json';
+    const before = JSON.parse(tauri.files.get(metaPath));
+    // two colleagues edited meta and wsColors; their shard has not reached us yet
+    const tPeer = new Date().toISOString();
+    const peer = JSON.parse(JSON.stringify(before));
+    peer.fields.meta.vision = 'peer vision';
+    peer.fields.meta.jira = Object.assign({}, peer.fields.meta.jira || {}, { sent: { 'HW-1': { owner: 'feature:x', f: {}, labels: [], type: 'Story', sprint: null } } });
+    peer.fieldsAt.meta = tPeer;
+    peer.fields.wsColors = Object.assign({}, peer.fields.wsColors || {}, { Peerstream: '#123456' });
+    peer.fieldsAt.wsColors = tPeer;
+    peer.updatedAt = tPeer; peer.updatedBy = 'peer-zz999'; peer.rev = before.rev + 1;
+    await tick(3);
+    // …while this (idle) machine writes the statuses it read from Jira
+    if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+    const wrote = b.HA.ai.commitQuiet('jira status', (s) => { s.jiraStatus = { status: { 'HW-1': { n: 'In Progress', c: 'indeterminate' } }, at: new Date().toISOString() }; });
+    ok(wrote === true, 'the status write went through');
+    mark = tauri.log.length;
+    await settle();
+    writes = shardWrites(tauri, mark);
+    eq(writes.map((w) => w.path), [metaPath + '.tmp'], 'the status write flushes only meta.json');
+    let disk = JSON.parse(tauri.files.get(metaPath));
+    eq(disk.fieldsAt.meta, before.fieldsAt.meta, 'the meta field keeps its stamp: a status write does not touch it');
+    eq(JSON.stringify(disk.fields.meta), JSON.stringify(before.fields.meta), '…nor its value');
+    ok(!!disk.fieldsAt.jiraStatus && disk.fieldsAt.jiraStatus > tPeer, 'jiraStatus is a field of its own, stamped by the write');
+    eq(disk.fields.jiraStatus.status['HW-1'].n, 'In Progress', 'the statuses are in meta.json');
+    // the colleagues' shard arrives
+    tauri.files.set(metaPath, JSON.stringify(peer));
+    await tauri.emitPaths(metaPath);
+    const live = b.state();
+    eq([live.meta.vision, live.meta.jira && live.meta.jira.sent && live.meta.jira.sent['HW-1'] && live.meta.jira.sent['HW-1'].type],
+      ['peer vision', 'Story'], 'a colleague\'s meta edit (and meta.jira.sent) survives the later status write');
+    eq(live.wsColors.Peerstream, '#123456', 'another colleague\'s wsColors edit survives too');
+    eq(live.jiraStatus && live.jiraStatus.status['HW-1'].n, 'In Progress', '…and so do the statuses');
+    // the next status write flushes the merged shard: all three on disk
+    b.HA.ai.commitQuiet('jira status', (s) => { s.jiraStatus = { status: { 'HW-1': { n: 'Done', c: 'done' } }, at: new Date().toISOString() }; });
+    await settle();
+    disk = JSON.parse(tauri.files.get(metaPath));
+    ok(disk.fields.meta.vision === 'peer vision' && disk.fields.wsColors.Peerstream === '#123456' && disk.fields.jiraStatus.status['HW-1'].n === 'Done',
+      'the next flush writes all three to disk');
+    eq(disk.fieldsAt.meta, tPeer, '…with the colleague\'s meta stamp kept');
+  }
+
   section('presence + editingIds');
   b.HA.presenceChanged('peer-zz999', { name: 'Peer', planId: pid, editing: [vId], ts: 1 });
   eq(Object.keys(b.info().peers), ['peer-zz999'], 'peer stored');
@@ -1349,7 +1393,7 @@ async function fixes() {
   }
 }
 
-// ---- presence P1–P7: heartbeat file, peers → chips (patched, not rendered),
+// ---- presence P1–P7: heartbeat file, peers → peerByItem (no row chips),
 // ignored entries, removal, nudge toast, cleanup on close, web build
 const presenceWrites = (tauri, from) => tauri.log.slice(from || 0).filter((l) => l.op === 'writeTextFile' && l.path.indexOf('/presence/') >= 0);
 async function presence() {

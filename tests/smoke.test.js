@@ -6909,6 +6909,23 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   window.HeadwayApp.ai.setView('scoping');
   calls.length = 0; key('=', { code: 'Equal' });
   ok(JSON.stringify(calls) === '[1]', 'the app zoom works on Scoping too');
+  // while typing in a text field the window zoom still works (like ⌘S)
+  const sf = doc.querySelector('#rowFilter');
+  sf.focus();
+  calls.length = 0;
+  const evField = new window.KeyboardEvent('keydown', { key: '=', code: 'Equal', metaKey: true, bubbles: true, cancelable: true });
+  sf.dispatchEvent(evField);
+  ok(JSON.stringify(calls) === '[1]' && evField.defaultPrevented, 'the app zoom works while focus is in a text field');
+  ok(doc.activeElement === sf, '…and leaves the field focused');
+  sf.blur();
+  // ⌥⌘= / ⌥⌘- zoom the timeline on Budgeting too, as the View menu does
+  ok(window.HeadwayApp.ai.setView('budget') === true, 'setup: Budgeting is on');
+  calls.length = 0; w = wp();
+  key('≠', { code: 'Equal', altKey: true });
+  ok(wp() > w && calls.length === 0, '⌥⌘= zooms the timeline on Budgeting');
+  w = wp();
+  key('–', { code: 'Minus', altKey: true });
+  ok(wp() < w, '⌥⌘- zooms it out on Budgeting');
   window.HeadwayApp.ai.setView('planning');
   click(doc.querySelector('#rows .row.band [data-act="phase-edit"]'));
   ok(!doc.querySelector('#modalHost').hidden, 'a dialog is open');
@@ -7039,7 +7056,7 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
         'restoring the local copy: the same toast');
       w2.close();
     });
-}).then(() => {
+}).then(async () => {
   // ---------------------------------------- Jira status, read-only (spec §6)
   const A = window.HeadwayApp;
   const zKey = (shift) => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'z', metaKey: true, shiftKey: !!shift, bubbles: true }));
@@ -7064,17 +7081,22 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   ok(!doc.querySelector('#hdrSprints .sc-hcell[data-col="jiraStatus"]'), 'Scoping: no Jira status column without a Jira project');
 
   // the quiet commit saves but never becomes an undo step
-  A.ai.commitQuiet('jira status', (s) => {
-    s.meta.jira.status = { 'HW-501': { n: 'In Review', c: 'indeterminate' }, 'HW-502': { n: 'Done', c: 'done' } };
-    s.meta.jira.statusAt = new Date().toISOString();
+  if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+  const qOk = A.ai.commitQuiet('jira status', (s) => {
+    s.jiraStatus = { status: { 'HW-501': { n: 'In Review', c: 'indeterminate' }, 'HW-502': { n: 'Done', c: 'done' } }, at: new Date().toISOString() };
   });
-  ok(state().meta.jira.status['HW-501'].n === 'In Review', 'commitQuiet writes the document');
+  ok(qOk === true && state().jiraStatus.status['HW-501'].n === 'In Review', 'commitQuiet writes the document (state.jiraStatus) and says so');
+  // the last-sent records ride across undo too (U3): a sync recorded after
+  // the keys were set must survive an undo past it
+  A.ai.commitQuiet('jira sent', (s) => { s.meta.jira.sent = { 'HW-501': { owner: 'feature:' + jIt.id, f: {}, labels: [], type: 'Story', sprint: null } }; });
   zKey();
   ok(!window.RM.itemById(state(), jIt.id).jiraKey, '⌘Z after commitQuiet undoes the edit before it');
-  ok(state().meta.jira.status && state().meta.jira.status['HW-501'].n === 'In Review', '…and does not revert the status');
+  ok(state().jiraStatus && state().jiraStatus.status['HW-501'].n === 'In Review', '…and does not revert the status');
+  ok(state().meta.jira.sent && state().meta.jira.sent['HW-501'] && state().meta.jira.sent['HW-501'].type === 'Story', '…nor the last-sent records (meta.jira.sent)');
   zKey(true);
-  ok(window.RM.itemById(state(), jIt.id).jiraKey === 'HW-501' && state().meta.jira.status['HW-502'].n === 'Done',
+  ok(window.RM.itemById(state(), jIt.id).jiraKey === 'HW-501' && state().jiraStatus.status['HW-502'].n === 'Done',
     '⌘⇧Z brings the keys back, statuses intact');
+  ok(state().meta.jira.sent && state().meta.jira.sent['HW-501'], '…and the last-sent records too');
 
   // with a project set, Scoping shows the column
   A.ai.commit('probe jira project', (s) => { s.meta.jira.project = 'HW'; });
@@ -7089,10 +7111,57 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   ok(!!fPill && fPill.textContent === 'In Review' && fPill.parentNode.querySelector('input[data-f="jiraKey"]'),
     'feature panel: the status pill sits next to the Jira key');
   ok(/read-only/.test(fPill && fPill.title), 'the pill says it is read-only');
+  // a status write while a field is being typed in waits (U1): the input
+  // keeps its node, its half-typed text and its focus
+  {
+    const keyInp = doc.querySelector('#panel input[data-f="jiraKey"]');
+    keyInp.focus();
+    keyInp.value = 'HW-50';
+    const before = JSON.stringify(state().jiraStatus);
+    const fake = { post: () => Promise.resolve({ issues: [{ key: 'HW-501', fields: { status: { name: 'Blocked', statusCategory: { key: 'indeterminate' } } } }] }) };
+    const stored = await window.HeadwayJira.refreshAfterSync(fake, state().meta.title);
+    ok(stored === false, 'the status store reports not-stored while a panel field is focused');
+    ok(keyInp.isConnected && keyInp.value === 'HW-50' && doc.activeElement === keyInp, '…and the input keeps its node, half-typed text and focus');
+    ok(JSON.stringify(state().jiraStatus) === before, '…and nothing was written');
+    ok(A.ai.commitQuiet('jira status', () => {}) === false, 'commitQuiet refuses while a panel field is focused');
+    keyInp.value = 'HW-501';
+    keyInp.blur();
+    ok(A.ai.commitQuiet('jira status', () => {}) === true, '…and writes again once the field is left');
+  }
   click(doc.querySelector('#panel [data-pst-edit="' + jSt.id + '"]'));
   const sPill = doc.querySelector('#panel .p-sec[data-sec="st-integrations"] .jira-pill');
   ok(!!sPill && sPill.textContent === 'Done' && sPill.classList.contains('jp-done') && sPill.parentNode.querySelector('input[data-stf="jiraKey"]'),
     'story panel: the status pill sits next to the Jira key');
+
+  // U10: an AI-panel "#N" reference to a STORY selects the story (stories
+  // share the number pool); an unknown number says "No item #N"
+  {
+    click(doc.querySelector('#viewTabs [data-view="scoping"]'));
+    click(doc.querySelector('#btnAI'));
+    const drawer = doc.querySelector('#aiDrawer');
+    const link = (n) => {
+      const a = doc.createElement('a');
+      a.className = 'ai-ref'; a.dataset.num = String(n); a.href = '#'; a.textContent = '#' + n;
+      drawer.appendChild(a);
+      click(a);
+      a.remove();
+    };
+    window.__headway.selectItem(null);
+    ok(window.__headway.getInfo().selStory === null, 'setup: nothing selected');
+    link(jSt.num);
+    const inf = window.__headway.getInfo();
+    ok(inf.selectedId === jIt.id && inf.selStory === jSt.id, 'a story reference selects the story (selStory set, its feature the selection)');
+    ok(inf.expanded[jIt.id] === true && !!doc.querySelector('#rows .row.story[data-story="' + jSt.id + '"]'), '…with its feature expanded so the story row shows');
+    ok(!!doc.querySelector('#panel .p-sec[data-sec="st-integrations"] input[data-stf="jiraKey"]'), '…and the panel shows the story');
+    ok(inf.view === 'scoping', '…staying on Scoping');
+    link(jIt.num);
+    ok(window.__headway.getInfo().selectedId === jIt.id && window.__headway.getInfo().selStory === null, 'a feature reference still selects the feature');
+    const toastsBefore = doc.querySelectorAll('#toasts .toast').length;
+    link(987654);
+    const ts = [...doc.querySelectorAll('#toasts .toast')].map((t) => t.textContent);
+    ok(ts.length > toastsBefore && /No item #987654/.test(ts[ts.length - 1]), 'an unknown number toasts "No item #…"');
+    click(doc.querySelector('#aiDrawer #aiClose'));
+  }
 
   // Planning: Key and Jira columns, hidden until asked for
   click(doc.querySelector('#viewTabs [data-view="planning"]'));
@@ -7233,6 +7302,18 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
       ok(!doc.querySelector('.drop-indicator'), 'Escape removes the drop indicator');
     });
     ok(snapStories() === snap0, 'Escape during a vertical story-bar drag changes nothing');
+
+    // the pointer taken away mid vertical drag: nothing changes and the bar
+    // is not left marked as dragging
+    layout();
+    y = rowTop(sRowSel) + 10;
+    bar('dg_s').dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 500, clientY: y }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 500, clientY: (y + b2Top) / 2 }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 500, clientY: b2Top + 4 }));
+    ok(bar('dg_s').classList.contains('dragging'), 'setup: the bar is .dragging mid vertical drag');
+    window.dispatchEvent(new window.MouseEvent('pointercancel', { bubbles: true }));
+    ok(!bar('dg_s').classList.contains('dragging'), 'a pointercancel during a vertical drag leaves no .dragging bar');
+    ok(!doc.querySelector('.drop-indicator') && snapStories() === snap0, '…removes the indicator and changes nothing');
 
     // left-pane story row dropped on a collapsed feature: appended there
     layout();

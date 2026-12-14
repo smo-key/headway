@@ -1149,7 +1149,7 @@ JR.apply(plan, client, null).then(function (result) {
         eq(doc.meta.jira.sent['HW-10'].type, 'Bug', 'the retype is recorded');
         ok(JR.status(doc).kind === 'clean', 'nothing waits afterwards');
         eq(searches, 1, 'a manual sync reads the statuses once after it committed');
-        eq(doc.meta.jira.status && doc.meta.jira.status['HW-10'], { n: 'In Review', c: 'indeterminate' }, '…so the pill is current');
+        eq(doc.jiraStatus.status && doc.jiraStatus.status['HW-10'], { n: 'In Review', c: 'indeterminate' }, '…so the pill is current');
         eq(doc.meta.jira.lastCounts.retyped, 1, 'lastCounts keeps the retype count');
         ok(/1 issue type changed/.test(JR.status(doc).last), 'the "Last sync" summary names it: ' + JR.status(doc).last);
         var rb = {};
@@ -1218,19 +1218,18 @@ JR.apply(plan, client, null).then(function (result) {
     var info = { remote: { 'HW-10': { summary: 'Beta', status: 'In Review', cat: 'indeterminate', done: false }, 'HW-99': null,
       'HW-20': { summary: 'x', status: 'Done', cat: 'done', done: true } } };
     JR.applyToState(s, { pulls: [] }, none, info);
-    eq(s.meta.jira.status, { 'HW-10': { n: 'In Review', c: 'indeterminate' }, 'HW-20': { n: 'Done', c: 'done' } }, 'applyToState writes meta.jira.status from the remote');
-    ok(typeof s.meta.jira.statusAt === 'string' && !isNaN(Date.parse(s.meta.jira.statusAt)), '…and stamps meta.jira.statusAt');
-    s.meta.jira.statusAt = 'old';
+    eq(s.jiraStatus.status, { 'HW-10': { n: 'In Review', c: 'indeterminate' }, 'HW-20': { n: 'Done', c: 'done' } }, 'applyToState writes state.jiraStatus from the remote');
+    ok(typeof s.jiraStatus.at === 'string' && !isNaN(Date.parse(s.jiraStatus.at)), '…and stamps jiraStatus.at');
+    s.jiraStatus.at = 'old';
     JR.applyToState(s, { pulls: [] }, none, info);
-    eq(s.meta.jira.statusAt, 'old', 'nothing changed → nothing written');
+    eq(s.jiraStatus.at, 'old', 'nothing changed → nothing written');
     JR.applyToState(s, { pulls: [] }, none, { remote: { 'HW-10': { status: 'Done', cat: 'done', done: true } } });
-    eq(s.meta.jira.status, { 'HW-10': { n: 'Done', c: 'done' }, 'HW-20': { n: 'Done', c: 'done' } }, 'a partial read updates its keys and keeps the rest');
-    ok(s.meta.jira.statusAt !== 'old', 'a change restamps statusAt');
+    eq(s.jiraStatus.status, { 'HW-10': { n: 'Done', c: 'done' }, 'HW-20': { n: 'Done', c: 'done' } }, 'a partial read updates its keys and keeps the rest');
+    ok(s.jiraStatus.at !== 'old', 'a change restamps jiraStatus.at');
     // the fingerprint ignores statuses
     var fp = JR.fingerprint(state);
     var s2 = RM.clone(state);
-    s2.meta.jira.status = { 'HW-10': { n: 'Done', c: 'done' } };
-    s2.meta.jira.statusAt = '2026-12-14T00:00:00Z';
+    s2.jiraStatus = { status: { 'HW-10': { n: 'Done', c: 'done' } }, at: '2026-12-14T00:00:00Z' };
     eq(JR.fingerprint(s2), fp, 'fingerprint is unchanged when statuses change');
     // the pill
     var pill = JR.statusPillHtml({ n: 'In Review', c: 'indeterminate' }, new Date().toISOString());
@@ -1246,7 +1245,7 @@ JR.apply(plan, client, null).then(function (result) {
     doc.meta.jira.syncedHash = JR.fingerprint(doc);
     globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return RM.clone(doc); },
       commit: function (label, fn) { labels.push(label); var s = RM.clone(doc); fn(s); doc = s; },
-      commitQuiet: function (label, fn) { quiet.push(label); var s = RM.clone(doc); fn(s); doc = s; } },
+      commitQuiet: function (label, fn) { quiet.push(label); var s = RM.clone(doc); fn(s); doc = s; return true; } },
       toast: function () {} };
     JR.hasCreds = function () { return true; };
     JR.loadCreds = function () { return { email: 'e', token: 't' }; };
@@ -1263,7 +1262,7 @@ JR.apply(plan, client, null).then(function (result) {
     return JR.autoTick().then(function (ran) {
       ok(ran === false, 'the tick did not sync');
       eq(searched, 1, '…but read the statuses');
-      eq(doc.meta.jira.status && doc.meta.jira.status['HW-10'], { n: 'In Progress', c: 'indeterminate' }, 'statuses land in the document');
+      eq(doc.jiraStatus.status && doc.jiraStatus.status['HW-10'], { n: 'In Progress', c: 'indeterminate' }, 'statuses land in the document');
       eq(labels, [], 'never through an undoable commit');
       eq(quiet.length, 1, 'through the quiet commit');
       return JR.autoTick();
@@ -1288,11 +1287,11 @@ JR.apply(plan, client, null).then(function (result) {
       JR.fetchImpl = function () { return Promise.reject(new Error('network down')); };
       var warn = console.warn, warned = [];
       console.warn = function () { warned.push([].slice.call(arguments).join(' ')); };
-      var before = JSON.stringify(doc.meta.jira.status);
+      var before = JSON.stringify(doc.jiraStatus.status);
       return JR.autoTick().then(function () {
         console.warn = warn;
         ok(warned.length === 1 && /Jira status refresh failed/.test(warned[0]), 'a failed refresh is one console line');
-        eq(JSON.stringify(doc.meta.jira.status), before, '…and the old values stay');
+        eq(JSON.stringify(doc.jiraStatus.status), before, '…and the old values stay');
         JR.fetchImpl = null;
         delete globalThis.HeadwayApp;
       });

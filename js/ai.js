@@ -2074,7 +2074,7 @@
       var rm = e.target.closest('[data-airm]');
       if (rm) { pending.splice(+rm.dataset.airm, 1); renderPending(); return; }
       var ref = e.target.closest('.ai-ref');
-      if (ref) { e.preventDefault(); if (!app().ai.selectNum(+ref.dataset.num)) app().toast('No feature #' + ref.dataset.num, 'err'); return; }
+      if (ref) { e.preventDefault(); if (!app().ai.selectNum(+ref.dataset.num)) app().toast('No item #' + ref.dataset.num, 'err'); return; }
       if (e.target.id === 'aiGoSettings') { e.preventDefault(); app().ai.openSettings(); }
     });
     // resize from the left edge
