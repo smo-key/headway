@@ -12,7 +12,8 @@
  *    create and issues to place in them, and done-flags to pull back.
  *  - apply(plan, client, onProgress) -> Promise<result>: runs the plan;
  *    never touches Headway state — the caller commits the returned keys.
- *  - adf(text): plain text -> Atlassian Document Format.
+ *  - adf(text): plain text -> Atlassian Document Format; htmlToAdf(html):
+ *    Headway rich text -> ADF blocks (paragraphs, lists, marks, links).
  *
  * Milestones never sync: they are dates on Headway's timeline, not work.
  * Every synced issue carries Start date + Due date so Jira's timeline
@@ -51,12 +52,16 @@
   function tagLabels(o) {
     return ((o && o.tags) || []).map(slug);
   }
+  // a titled block of rich text: a level-3 heading over its ADF, or nothing
+  function heading(title) {
+    return { type: 'heading', attrs: { level: 3 }, content: [{ type: 'text', text: title }] };
+  }
   function section(title, html) {
-    var t = RM.htmlToText(html);
-    return t ? title + ':\n' + t : '';
+    var blocks = JR.htmlToAdf(html);
+    return blocks.length ? [heading(title)].concat(blocks) : [];
   }
   function joinSections(parts) {
-    return parts.filter(Boolean).join('\n\n');
+    return [].concat.apply([], parts);
   }
   function sched(x) { return x && x.startDay != null && x.durDays != null; }
   function iso(meta, day) { return RM.fmtISO(RM.dayToDate(meta, day)); }
@@ -122,6 +127,165 @@
     });
     return { type: 'doc', version: 1, content: content };
   };
+  JR.adfDoc = function (blocks) {
+    return { type: 'doc', version: 1, content: blocks };
+  };
+
+  // ------------------------------------------------------------ rich text
+  // Headway's rich HTML (B I U S EM STRONG UL OL LI P DIV BR, no
+  // attributes) -> ADF block nodes. Pure string parsing so it runs in Node;
+  // any other tag is unwrapped, URLs become link marks (as Headway shows
+  // them) and empty blocks are dropped. Text without tags reads like adf().
+  var MARK_TAGS = { b: 'strong', strong: 'strong', i: 'em', em: 'em', u: 'underline', s: 'strike' };
+  var BLOCK_TAGS = /^(p|div|h[1-6]|blockquote|pre|tr)$/;
+  var ENTITIES = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  var URL_RE = /https?:\/\/[^\s<>"']+/g;
+  function decodeEntities(s) {
+    return s.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, function (m, e) {
+      if (e.charAt(0) !== '#') return ENTITIES.hasOwnProperty(e.toLowerCase()) ? ENTITIES[e.toLowerCase()] : m;
+      var c = /x/i.test(e.charAt(1)) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      if (c === 160) return ' ';
+      if (!c || c > 0x10FFFF) return m;
+      if (c < 0x10000) return String.fromCharCode(c);
+      c -= 0x10000;
+      return String.fromCharCode(0xD800 + (c >> 10), 0xDC00 + (c & 0x3FF));
+    });
+  }
+  // a run of text -> text nodes, URLs split out with a link mark
+  function textNodes(text, types) {
+    var out = [], last = 0, m;
+    var marks = types.map(function (t) { return { type: t }; });
+    function push(t, mk) {
+      if (t) out.push(mk.length ? { type: 'text', text: t, marks: mk } : { type: 'text', text: t });
+    }
+    URL_RE.lastIndex = 0;
+    while ((m = URL_RE.exec(text))) {
+      var u = m[0], tail = u.match(/[.,;:!?)\]}'"]+$/);
+      if (tail) u = u.slice(0, -tail[0].length);
+      push(text.slice(last, m.index), marks);
+      push(u, marks.concat([{ type: 'link', attrs: { href: u } }]));
+      last = m.index + u.length;
+    }
+    push(text.slice(last), marks);
+    return out;
+  }
+  // inline runs ({ text, marks } or { br }) -> a paragraph, or null when it
+  // holds nothing; neighbours with the same marks merge, whitespace at the
+  // edges of each line and breaks at the edges of the block are dropped
+  function paragraphOf(runs) {
+    var lines = [[]];
+    runs.forEach(function (r) {
+      if (r.br) { lines.push([]); return; }
+      var line = lines[lines.length - 1], prev = line[line.length - 1], key = r.marks.join(',');
+      if (prev && prev.key === key) prev.text += r.text;
+      else line.push({ text: r.text, marks: r.marks, key: key });
+    });
+    lines.forEach(function (line) {
+      while (line.length && !(line[0].text = line[0].text.replace(/^\s+/, ''))) line.shift();
+      while (line.length && !(line[line.length - 1].text = line[line.length - 1].text.replace(/\s+$/, ''))) line.pop();
+    });
+    while (lines.length && !lines[0].length) lines.shift();
+    while (lines.length && !lines[lines.length - 1].length) lines.pop();
+    if (!lines.length) return null;
+    var content = [];
+    lines.forEach(function (line, i) {
+      if (i) content.push({ type: 'hardBreak' });
+      line.forEach(function (r) { content = content.concat(textNodes(r.text, r.marks)); });
+    });
+    return { type: 'paragraph', content: content };
+  }
+  function isList(n) { return n.type === 'bulletList' || n.type === 'orderedList'; }
+  function isItem(n) { return n.type === 'listItem'; }
+  JR.htmlToAdf = function (html) {
+    var src = html == null ? '' : String(html);
+    var root = { content: [] };
+    if (!/<\/?[a-z][^>]*>/i.test(src)) {
+      decodeEntities(src).replace(/\r\n?/g, '\n').split(/\n{2,}/).forEach(function (para) {
+        var runs = [];
+        para.split('\n').forEach(function (line, i) {
+          if (i) runs.push({ br: true });
+          runs.push({ text: line, marks: [] });
+        });
+        var p = paragraphOf(runs);
+        if (p) root.content.push(p);
+      });
+      return root.content;
+    }
+    // frames: the root, then open lists and list items
+    var stack = [root], runs = null, marks = [];
+    function top() { return stack[stack.length - 1]; }
+    // ends the current paragraph at a block boundary; marks left open by
+    // unclosed tags end with it
+    function flush() {
+      var p = runs && paragraphOf(runs);
+      if (p) top().content.push(p);
+      runs = null;
+      marks = [];
+    }
+    function open(node) { flush(); stack.push(node); }
+    function pop() {
+      var n = stack.pop();
+      if (!n.content.length) return;
+      // a list item must lead with a paragraph
+      if (isItem(n) && n.content[0].type !== 'paragraph') n.content.unshift({ type: 'paragraph', content: [] });
+      top().content.push(n);
+    }
+    // close the nearest open frame that matches, and everything inside it
+    function close(match) {
+      flush();
+      for (var i = stack.length - 1; i > 0; i--) {
+        if (match(stack[i])) { while (stack.length > i) pop(); return; }
+      }
+    }
+    function inline(run) {
+      if (!runs) {
+        if (!run.br && !/\S/.test(run.text)) return;
+        if (isList(top())) stack.push({ type: 'listItem', content: [] });
+        runs = [];
+      }
+      runs.push(run);
+    }
+    function activeMarks() {
+      return marks.filter(function (t, i) { return marks.indexOf(t) === i; });
+    }
+    src = src.replace(/<(script|style)[\s\S]*?<\/\1\s*>/gi, '').replace(/<!--[\s\S]*?-->/g, '');
+    var re = /<(\/?)([a-z][a-z0-9]*)[^>]*>|([^<]+|<)/gi, m;
+    while ((m = re.exec(src))) {
+      if (m[3] != null) {
+        inline({ text: decodeEntities(m[3].replace(/[ \t\r\n]+/g, ' ')), marks: activeMarks() });
+        continue;
+      }
+      var end = !!m[1], tag = m[2].toLowerCase();
+      if (MARK_TAGS[tag]) {
+        var k = marks.lastIndexOf(MARK_TAGS[tag]);
+        if (!end) marks.push(MARK_TAGS[tag]);
+        else if (k !== -1) marks.splice(k, 1);
+      } else if (tag === 'br') inline({ br: true });
+      else if (tag === 'ul' || tag === 'ol') {
+        if (end) close(isList);
+        else {
+          // a list straight inside a list (pasted HTML does this) nests
+          // under the previous item; ADF lists hold only list items
+          flush();
+          if (isList(top())) {
+            var items = top().content, prev = items[items.length - 1];
+            if (prev && isItem(prev)) stack.push(items.pop());
+            else stack.push({ type: 'listItem', content: [] });
+          }
+          open({ type: tag === 'ul' ? 'bulletList' : 'orderedList', content: [] });
+        }
+      } else if (tag === 'li') {
+        if (end || isItem(top())) close(isItem);
+        if (!end) {
+          if (!isList(top())) open({ type: 'bulletList', content: [] });
+          open({ type: 'listItem', content: [] });
+        }
+      } else if (BLOCK_TAGS.test(tag)) flush();
+    }
+    flush();
+    while (stack.length > 1) pop();
+    return root.content;
+  };
 
   // Headway priority letters -> Jira's default priority names
   JR.PRIORITY_NAMES = {
@@ -175,16 +339,20 @@
     var meta = state.meta;
     var phase = null;
     state.phases.forEach(function (p) { if (p.id === it.phaseId) phase = p; });
-    var checklist = cfg.pushStories ? '' : it.stories.map(function (s) {
-      return (s.done ? '[x] ' : '[ ] ') + s.title;
-    }).join('\n');
+    var checklist = cfg.pushStories || !it.stories.length ? [] : [heading('Stories'), {
+      type: 'bulletList',
+      content: it.stories.map(function (s) {
+        return { type: 'listItem', content: [{ type: 'paragraph', content: [
+          { type: 'text', text: (s.done ? '☑ ' : '☐ ') + (s.title || '(untitled)') }] }] };
+      })
+    }];
     var f = {
       project: { key: cfg.project },
       issuetype: { name: typeName(info, state, it, 'feature') },
       summary: it.feature || '(untitled)',
-      description: JR.adf(joinSections([
-        RM.htmlToText(it.description),
-        checklist ? 'Stories:\n' + checklist : '',
+      description: JR.adfDoc(joinSections([
+        JR.htmlToAdf(it.description),
+        checklist,
         section('Enables', it.enables),
         section('Out of scope', it.outOfScope),
         section('External dependencies', it.extDeps),
@@ -209,8 +377,8 @@
       project: { key: cfg.project },
       issuetype: { name: typeName(info, state, st, 'story') },
       summary: st.title || '(untitled)',
-      description: JR.adf(joinSections([
-        RM.htmlToText(st.description),
+      description: JR.adfDoc(joinSections([
+        JR.htmlToAdf(st.description),
         section('Acceptance criteria', st.ac)
       ])),
       labels: ['feature-' + slug(it.feature), it.workstream ? 'ws-' + slug(it.workstream) : '']
@@ -1072,17 +1240,20 @@
     }
     (state.items || []).forEach(function (it) {
       if (it.milestone || !JR.inScope(state, scope, it)) return;
-      parts.push([it.num, it.jiraKey || '', it.feature, RM.htmlToText(it.description || ''), it.epic || '', it.workstream || '',
+      parts.push([it.num, it.jiraKey || '', it.feature, it.description || '', it.epic || '', it.workstream || '',
         it.size || '', it.priority || '', it.deadline || '', it.startDay, it.durDays, it.done ? 1 : 0, it.phaseId,
-        depNums(it), (it.assignees || []).join(','), RM.htmlToText(it.enables || ''), RM.htmlToText(it.outOfScope || ''),
-        RM.htmlToText(it.extDeps || ''), RM.htmlToText(it.notes || ''),
+        depNums(it), (it.assignees || []).join(','), it.enables || '', it.outOfScope || '',
+        it.extDeps || '', it.notes || '',
         (it.stories || []).map(function (st) {
           return [st.jiraKey || '', st.title, st.done ? 1 : 0, st.priority || '', st.deadline || '', st.startDay, st.durDays,
-            (st.assignees || []).join(','), RM.htmlToText(st.description || ''), RM.htmlToText(st.ac || '')].join('');
+            (st.assignees || []).join(','), st.description || '', st.ac || ''].join('');
         }).join('')].join(''));
     });
     var ej = state.epicJira || {};
     parts.push(Object.keys(ej).sort().map(function (k) { return k + '=' + ej[k]; }).join(','));
+    // the description format pushed to Jira: bumping it resyncs every
+    // document once (adf1: rich text as formatted ADF, spec §4)
+    parts.push('adf1');
     var str = parts.join('\n');
     // FNV-1a keeps the stored value short
     var h = 0x811c9dc5;
