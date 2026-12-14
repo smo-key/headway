@@ -3424,6 +3424,11 @@ body[data-view="history"] #panelPeek { display: none; }
 .jr-plan li { margin: 3px 0; }
 .jr-list { max-height: 160px; overflow: auto; font-size: 12px; color: var(--ink-2); }
 .jr-list div { padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jr-ws { margin-bottom: 12px; }
+.jr-ws-list { display: flex; flex-wrap: wrap; gap: 4px 16px; max-height: 120px; overflow: auto; font-size: 13px; }
+.jr-ws-list label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.jr-ws-list input { margin: 0; accent-color: var(--blue); }
+.jr-ws-list label:has(input:disabled) { color: var(--ink-3); cursor: default; }
 
 /* topbar Jira sync status: icon + a dot that reads off / never / dirty / clean / error */
 #btnJira { position: relative; }

@@ -3343,6 +3343,18 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(docJson.indexOf('x.atlassian.net') !== -1, 'the site and project are shared through the document');
   ok(window.HeadwayJira.credsFor(state()).site === 'https://x.atlassian.net', 'the login pairs with the document site');
   window.localStorage.removeItem('headway-jira-v1');
+  // the per-person workstream filter keys on the open document; the browser build has one
+  ok(window.HeadwayApp.ai.docKey() === 'local', 'the browser build keys the Jira filter as local');
+  // the Sync dialog without a login still opens (and reads the filter) without throwing
+  window.HeadwayJira.saveWsFilter('local', ['Gone']);
+  let threw = null;
+  try { window.HeadwayJira.syncModal(); window.HeadwayJira.statusMenu(doc.querySelector('#btnJira') || doc.body); } catch (e) { threw = e; }
+  ok(!threw, 'Sync dialog and status menu open without a login' + (threw ? ': ' + threw.message : ''));
+  ok(/Add your Jira login/.test(doc.querySelector('#modalHost').textContent), 'the dialog asks for the login');
+  window.HeadwayJira.saveWsFilter('local', null);
+  window.HeadwayApp.closeModal();
+  doc.querySelector('#popover').hidden = true;
+  doc.querySelector('#popover').innerHTML = '';
 }
 
 // ---------------------------------------------------------------- workstream via context menu

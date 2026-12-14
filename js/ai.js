@@ -776,8 +776,8 @@
   function syncJira(A, state, dryRun) {
     var JR = root.HeadwayJira;
     if (!JR) throw new Error('the Jira module is not loaded');
-    var creds = JR.loadCreds();
-    var cfg = JR.cfgOf(state, creds);
+    var creds = JR.credsFor(state);
+    var cfg = JR.cfgFor(state);
     if (!creds.site || !creds.email || !creds.token) throw new Error('Jira is not connected on this machine — the user sets site, email and API token in Setup → Jira Integration');
     if (!cfg.project) throw new Error('no Jira project key is mapped — set it in Setup → Jira Integration (or update_project meta/jira/project)');
     var client = JR.client(creds);
@@ -803,7 +803,7 @@
           s.meta.jira = s.meta.jira || {};
           s.meta.jira.lastSync = new Date().toISOString();
           s.meta.jira.lastErrors = result.errors.length;
-          if (JR.fingerprint) s.meta.jira.syncedHash = JR.fingerprint(s);
+          JR.recordSynced(s, cfg);
         });
         var keys = {};
         plan.features.forEach(function (f) { if (f.key) keys['#' + f.num] = f.key; });

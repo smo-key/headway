@@ -123,6 +123,7 @@
   var historyMemo = null;    // merged, plan-filtered view; dropped on any change
   var resumeInfo = null;     // {marker, activePlanId} from the ui snapshot, consumed by resumeBundle()
   var bundleMarker = null;   // <Project>/<Project>.headway of the open project (recents, resume)
+  var bundleDocId = null;    // headway.json docId of the open project (per-document local prefs)
   var planDocCache = {};     // planId → assembled state for the Compare overlay
   var planLoading = {};      // planId → true while its readPlan is in flight
   var deferredExternal = []; // peer envelopes held back while a drag touches their entity
@@ -1229,6 +1230,7 @@
     bundleDir = dir;
     bundleMarker = res.marker || (HeadwayDesktop.markerPath ? HeadwayDesktop.markerPath() : null);
     activePlanId = res.planId;
+    bundleDocId = (res.headway && res.headway.docId) || null;
     planList = RMBundle.mergePlanList([], res.plans || []);
     lastCanon = {}; lastEnv = {};
     RMBundle.KINDS.forEach(function (kind) {
@@ -1330,7 +1332,7 @@
     closing = flushBundle().catch(function () { /* toasted already */ }).then(function () {
       return stopPresence(bundleDir, userId()); // heartbeat off + our file gone before the session forgets the folder
     }).then(function () {
-      docKind = 'xlsx'; bundleDir = null; bundleMarker = null; activePlanId = null; planList = [];
+      docKind = 'xlsx'; bundleDir = null; bundleMarker = null; bundleDocId = null; activePlanId = null; planList = [];
       lastCanon = {}; lastEnv = {}; pendingHistory = []; ownLines = [];
       localAt = {}; localVal = {}; planGone = false; detached = false;
       historyCache = null; historyMemo = null; historyLoad = null;
@@ -14492,6 +14494,8 @@
       },
       validation: function () { return validation || RM.validate(state); },
       userName: userName,
+      // this machine's key for per-document prefs (the Jira workstream filter)
+      docKey: function () { return docKind === 'bundle' && bundleDocId && activePlanId ? bundleDocId + '/' + activePlanId : 'local'; },
       ui: function () {
         var sel = selectedId ? RM.itemById(state, selectedId) : null;
         return {

@@ -199,6 +199,58 @@ eq(JR.wsOptions(wsState), ['Data', 'Web', RM.defaultWsName(wsState)], 'wsOptions
 eq(JR.normWsFilter(wsState, ['Data', 'Gone']), ['Data'], 'normWsFilter drops names no longer in the document');
 eq(JR.normWsFilter(wsState, ['Gone']), null, 'normWsFilter falls back to all when nothing valid is left');
 eq(JR.normWsFilter(wsState, null), null, 'normWsFilter of null is all');
+
+// per-person filter storage (a stub localStorage; no HeadwayApp, so the docKey is 'local')
+var lsData = {};
+global.localStorage = {
+  getItem: function (k) { return Object.prototype.hasOwnProperty.call(lsData, k) ? lsData[k] : null; },
+  setItem: function (k, v) { lsData[k] = String(v); },
+  removeItem: function (k) { delete lsData[k]; }
+};
+eq(JR.WS_KEY, 'headway-jira-ws-v1', 'the filter storage key');
+JR.saveWsFilter('d/p', ['Data']);
+eq(JR.loadWsFilter('d/p'), ['Data'], 'a saved filter loads back for its docKey');
+eq(JR.loadWsFilter('d/q'), null, 'another docKey has no filter');
+eq(JSON.parse(lsData[JR.WS_KEY])['d/p'].ws, ['Data'], 'stored as { docKey: { ws } }');
+JR.saveWsFilter('d/p', null);
+ok(!('d/p' in JSON.parse(lsData[JR.WS_KEY])), 'saving null removes the entry');
+eq(JR.cfgFor(wsState).workstreams, null, 'cfgFor without a saved filter syncs all workstreams');
+JR.saveWsFilter('local', ['Gone']);
+eq(JR.cfgFor(wsState).workstreams, null, 'cfgFor normalises a stale filter to all');
+JR.saveWsFilter('local', ['Web', 'Data']);
+var fCfg = JR.cfgFor(wsState);
+eq(fCfg.workstreams, ['Web', 'Data'], 'cfgFor reads the filter for the open document');
+var shState = RM.clone(wsState);
+shState.meta.jira.syncedHash = 'doc-hash';
+eq(JR.syncedHash(shState, fCfg), null, 'a filtered syncedHash reads the local entry, not the document');
+var fFp = JR.fingerprint(shState, fCfg.workstreams);
+JR.markSynced(fCfg, fFp);
+eq(JR.syncedHash(shState, fCfg), fFp, 'markSynced records the filtered fingerprint locally');
+eq(shState.meta.jira.syncedHash, 'doc-hash', 'a filtered sync leaves meta.jira.syncedHash alone');
+eq(JR.loadWsFilter('local'), ['Web', 'Data'], 'markSynced keeps the saved filter');
+eq(JR.syncedHash(shState, JR.cfgOf(shState, {})), 'doc-hash', 'an unfiltered syncedHash reads the document');
+JR.saveWsFilter('local', null);
+eq(JR.cfgFor(wsState).workstreams, null, 'clearing the filter syncs all again');
+
+// the Sync dialog's ticked list
+var wsAll = JR.wsFilterHtml(wsState, null);
+ok(/data-jr-ws-all[^>]*checked/.test(wsAll), 'list null: All workstreams is checked');
+var wsBoxes = wsAll.match(/<input[^>]*data-jr-ws="[^"]*"[^>]*>/g) || [];
+eq(wsBoxes.length, 3, 'one box per workstream (the default is used by g)');
+ok(wsBoxes.every(function (b) { return / disabled/.test(b); }), 'list null: the per-workstream boxes are disabled');
+var wsSome = JR.wsFilterHtml(wsState, ['Web']);
+ok(!/data-jr-ws-all[^>]*checked/.test(wsSome), 'a list: All is unchecked');
+var someBoxes = wsSome.match(/<input[^>]*data-jr-ws="[^"]*"[^>]*>/g) || [];
+ok(someBoxes.every(function (b) { return !/ disabled/.test(b); }), 'a list: the boxes are enabled');
+eq(someBoxes.filter(function (b) { return / checked/.test(b); }).map(function (b) { return b.match(/data-jr-ws="([^"]*)"/)[1]; }), ['Web'],
+  'a list: exactly its workstreams are checked');
+var noDf = RM.clone(wsState);
+noDf.items = noDf.items.filter(function (it) { return it.workstream; });
+ok((JR.wsFilterHtml(noDf, null).match(/data-jr-ws="/g) || []).length === 2, 'the unused default workstream is not listed');
+ok(JR.wsFilterHtml(noDf, [RM.defaultWsName(noDf)]).indexOf('data-jr-ws="' + RM.defaultWsName(noDf) + '"') !== -1,
+  'the default workstream is listed while the filter names it');
+ok(JR.wsFilterHtml(RM.normalizeState({ meta: { title: 'x' }, items: [{ id: 'z', num: 1, feature: '<b>', workstream: 'A&B' }] }), null)
+  .indexOf('A&amp;B') !== -1, 'workstream names are escaped');
 ok(JR.keysOf(wsState, wsCfg).indexOf('HW-40') === -1 && JR.keysOf(wsState, wsCfg).indexOf('HW-31') !== -1, 'keysOf is scoped to the filter');
 ok(JR.keysOf(wsState, JR.cfgOf(wsState, {})).indexOf('HW-40') !== -1, 'keysOf without a filter keeps every key');
 var pplState = RM.clone(wsState);
@@ -555,6 +607,7 @@ JR.apply(plan, client, null).then(function (result) {
     if (opts.method === 'PUT') return reply(204, null);
     return reply(201, null);
   };
+  var goodFetch = JR.fetchImpl;
   return JR.autoTick().then(function (ran) {
     ok(ran === true, 'the tick ran a sync');
     ok(labels[labels.length - 1] === 'jira sync', 'the result was committed');
@@ -573,8 +626,26 @@ JR.apply(plan, client, null).then(function (result) {
     eq(JR.autoDue(doc), null, '…and does not retry until the next change');
     doc.items[0].feature = 'Alpha v4';
     ok(!!JR.autoDue(doc), 'a new change makes it due again');
-    JR.fetchImpl = null;
-    delete globalThis.HeadwayApp;
+    // a filtered run: scoped fingerprint, recorded on this machine only
+    JR.fetchImpl = goodFetch;
+    JR.autoFailedHash = null;
+    JR.saveWsFilter('local', ['Data']);
+    eq(JR.autoDue(doc), JR.fingerprint(doc, ['Data']), 'a filtered auto-sync is due on the scoped fingerprint');
+    var docHash = doc.meta.jira.syncedHash;
+    return JR.autoTick().then(function (ran4) {
+      ok(ran4 === true, 'the filtered tick ran');
+      eq(doc.meta.jira.syncedHash, docHash, 'a filtered sync never writes meta.jira.syncedHash');
+      eq(JR.syncedHash(doc, JR.cfgFor(doc)), JR.fingerprint(doc, ['Data']), 'it records the scoped fingerprint locally');
+      eq(JR.status(doc).kind, 'clean', 'the status reads the filtered scope as clean');
+      eq(JR.status(doc).ws, ['Data'], 'the status carries the filter');
+      eq(JR.autoDue(doc), null, 'nothing more is due in scope');
+      RM.itemById(doc, 'b').feature = 'Beta elsewhere';
+      eq(JR.autoDue(doc), null, 'a change outside the filter is not due');
+      JR.saveWsFilter('local', null);
+      ok(!!JR.autoDue(doc), 'with the filter cleared the document hash applies again');
+      JR.fetchImpl = null;
+      delete globalThis.HeadwayApp;
+    });
   });
 }).then(function () {
   console.log('— apply: out-of-scope blocker key');

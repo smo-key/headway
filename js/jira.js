@@ -39,6 +39,9 @@
   // storage under this key. The document carries the shared part (site,
   // project, issue types) in meta.jira and never the token.
   JR.LOCAL_KEY = 'headway-jira-v1';
+  // Each person's workstream filter, per document (HeadwayApp.ai.docKey()):
+  // { docKey: { ws: [names] | null, synced: fingerprint of the last filtered sync | null } }
+  JR.WS_KEY = 'headway-jira-ws-v1';
 
   // ------------------------------------------------------------ helpers
   function slug(s) {
@@ -1017,7 +1020,8 @@
     var j = (state && state.meta && state.meta.jira) || {};
     var items = ((state && state.items) || []).filter(function (it) { return !it.milestone; });
     var linked = items.filter(function (it) { return !!it.jiraKey; }).length;
-    var out = { linked: linked, total: items.length, lastSync: j.lastSync || null, project: j.project || '', last: '' };
+    var cfg = JR.cfgFor(state);
+    var out = { linked: linked, total: items.length, lastSync: j.lastSync || null, project: j.project || '', last: '', ws: cfg.workstreams };
     var lc2 = j.lastCounts;
     if (lc2) {
       var bits = [];
@@ -1034,7 +1038,8 @@
     if (!j.lastSync) { out.kind = 'never'; out.label = 'Not synced yet'; return out; }
     out.auto = j.auto !== false;
     if (j.lastErrors) { out.kind = 'error'; out.label = 'Last sync had ' + j.lastErrors + ' problem' + (j.lastErrors === 1 ? '' : 's'); return out; }
-    if (j.syncedHash && JR.fingerprint(state) === j.syncedHash) { out.kind = 'clean'; out.label = 'In sync with ' + j.project; return out; }
+    var sh = JR.syncedHash(state, cfg);
+    if (sh && JR.fingerprint(state, cfg.workstreams) === sh) { out.kind = 'clean'; out.label = 'In sync with ' + j.project; return out; }
     out.kind = 'dirty'; out.label = 'Changes since the last sync';
     return out;
   };
@@ -1073,6 +1078,73 @@
   function app() { return root.HeadwayApp; }
   function docCfg() { return cfgOf(app().ai.state(), null); }
 
+  // ---- the per-person workstream filter (never in the document)
+  function wsStore() {
+    try { return JSON.parse(root.localStorage.getItem(JR.WS_KEY) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function wsStoreSave(all) {
+    try { root.localStorage.setItem(JR.WS_KEY, JSON.stringify(all)); } catch (e) { /* storage blocked */ }
+  }
+  function curDocKey() {
+    var A = app();
+    return A && A.ai && A.ai.docKey ? A.ai.docKey() : 'local';
+  }
+  JR.loadWsFilter = function (docKey) {
+    var e = wsStore()[docKey];
+    return e && Array.isArray(e.ws) ? e.ws : null;
+  };
+  // null removes the entry (All workstreams)
+  JR.saveWsFilter = function (docKey, list) {
+    var all = wsStore();
+    if (!Array.isArray(list)) delete all[docKey];
+    else all[docKey] = { ws: list, synced: (all[docKey] && all[docKey].synced) || null };
+    wsStoreSave(all);
+  };
+  // the sync settings for the open document: its mapping, this machine's
+  // login and this person's (normalised) workstream filter
+  JR.cfgFor = function (state) {
+    var key = curDocKey();
+    var cfg = cfgOf(state, JR.credsFor(state));
+    cfg.workstreams = JR.normWsFilter(state, JR.loadWsFilter(key));
+    cfg.docKey = key;
+    return cfg;
+  };
+  // the fingerprint the last sync of this scope recorded: the document's
+  // for an unfiltered sync, this machine's for a filtered one
+  JR.syncedHash = function (state, cfg) {
+    if (!cfg || !cfg.workstreams) return (state && state.meta && state.meta.jira && state.meta.jira.syncedHash) || null;
+    var e = wsStore()[cfg.docKey || curDocKey()];
+    return (e && e.synced) || null;
+  };
+  // a filtered sync records its fingerprint here; an unfiltered one is
+  // recorded by the caller in meta.jira.syncedHash
+  JR.markSynced = function (cfg, fp) {
+    if (!cfg || !cfg.workstreams) return;
+    var all = wsStore(), key = cfg.docKey || curDocKey();
+    all[key] = { ws: (all[key] && all[key].ws) || cfg.workstreams, synced: fp };
+    wsStoreSave(all);
+  };
+  // record a finished sync of cfg's scope; call inside a commit with its state
+  function recordSynced(s, cfg) {
+    var fp = JR.fingerprint(s, cfg.workstreams);
+    if (cfg.workstreams) JR.markSynced(cfg, fp);
+    else { s.meta.jira = s.meta.jira || {}; s.meta.jira.syncedHash = fp; }
+  }
+  JR.recordSynced = recordSynced;
+  // the Sync dialog's ticked list; the default workstream only when used or picked
+  JR.wsFilterHtml = function (state, list) {
+    var dn = RM.defaultWsName(state);
+    var all = !Array.isArray(list);
+    var opts = JR.wsOptions(state).filter(function (w) {
+      return w !== dn || (!all && list.indexOf(w) !== -1) || (state.items || []).some(function (it) { return !it.milestone && JR.wsOf(state, it) === dn; });
+    });
+    return '<div class="m-sec jr-ws"><label>Workstreams</label><div class="jr-ws-list">' +
+      '<label><input type="checkbox" data-jr-ws-all' + (all ? ' checked' : '') + '> All workstreams</label>' +
+      opts.map(function (w) {
+        return '<label><input type="checkbox" data-jr-ws="' + esc(w) + '"' + (!all && list.indexOf(w) !== -1 ? ' checked' : '') + (all ? ' disabled' : '') + '> ' + esc(w) + '</label>';
+      }).join('') + '</div></div>';
+  };
+
   JR.renderStatus = function (btn, state) {
     if (!btn) return;
     var st = JR.status(state);
@@ -1090,10 +1162,12 @@
   // progress, a toast reports the outcome, and the keys / done flags land
   // in the document through one commit. Nothing here needs a dialog open.
   // opts: { quiet } — an automatic run only speaks up about problems;
-  // { resume } — the caller already opened JR.job (auto-sync discovery)
+  // { resume } — the caller already opened JR.job (auto-sync discovery);
+  // { cfg } — the settings the plan was made with (its workstream scope)
   JR.runSync = function (plan, client, info, opts) {
     var A = app();
     opts = opts || {};
+    var cfg = opts.cfg || JR.cfgFor(A.ai.state());
     if (JR.job && !opts.resume) { A.toast('A Jira sync is already running'); return Promise.resolve(null); }
     var title = A.ai.state().meta.title;
     JR.job = { progress: 'Starting…', title: title, startedAt: Date.now(), auto: !!opts.quiet };
@@ -1120,7 +1194,7 @@
         s.meta.jira.lastErrors = result.errors.length;
         s.meta.jira.lastCounts = { created: result.created, updated: result.updated, linked: result.linked,
           sprints: result.sprintAssigned, done: result.transitioned, pulled: plan.pulls.length };
-        s.meta.jira.syncedHash = JR.fingerprint(s);
+        recordSynced(s, cfg);
       });
       if (!opts.quiet || result.errors.length) {
         A.toast('Jira sync: ' + result.created + ' created, ' + result.updated + ' updated' +
@@ -1168,8 +1242,9 @@
     var j = (state.meta && state.meta.jira) || {};
     if (!JR.autoEnabled(state) || !JR.hasCreds() || !j.project) return null;
     if (!j.lastSync && !JR.linkedOnce(state)) return null;
-    var fp = JR.fingerprint(state);
-    if (fp === j.syncedHash || fp === JR.autoFailedHash) return null;
+    var cfg = JR.cfgFor(state);
+    var fp = JR.fingerprint(state, cfg.workstreams);
+    if (fp === JR.syncedHash(state, cfg) || fp === JR.autoFailedHash) return null;
     return fp;
   };
   JR.autoTick = function () {
@@ -1179,7 +1254,7 @@
     var fp = JR.autoDue(state);
     if (!fp) return Promise.resolve(false);
     var creds = JR.credsFor(state);
-    var cfg = cfgOf(state, creds);
+    var cfg = JR.cfgFor(state);
     if (!creds.site) return Promise.resolve(false);
     var client = JR.client(creds);
     JR.job = { progress: 'Looking at Jira…', title: state.meta.title, startedAt: Date.now(), auto: true };
@@ -1190,11 +1265,12 @@
       if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done) {
         // nothing Jira needs — remember this shape so the tick stays quiet
         JR.job = null;
-        A.ai.commit('jira sync', function (s) { s.meta.jira = s.meta.jira || {}; s.meta.jira.syncedHash = JR.fingerprint(s); });
+        if (cfg.workstreams) JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams));
+        else A.ai.commit('jira sync', function (s) { recordSynced(s, cfg); });
         JR.refreshStatus();
         return true;
       }
-      return JR.runSync(plan, client, info, { quiet: true, resume: true, fingerprint: fp }).then(function () { return true; });
+      return JR.runSync(plan, client, info, { quiet: true, resume: true, fingerprint: fp, cfg: cfg }).then(function () { return true; });
     }, function (err) {
       JR.job = null;
       JR.autoFailedHash = fp;
@@ -1253,6 +1329,7 @@
     var lastLine = st.lastSync && st.kind !== 'busy' ? 'Last sync ' + ago(st.lastSync) + (st.last ? ': ' + st.last : '') : '';
     A.openDropdown(anchor, [
       { label: esc(detail), disabled: true },
+      st.ws ? { label: esc('Syncing: ' + st.ws.join(', ')), disabled: true } : null,
       lastLine ? { label: esc(lastLine), disabled: true } : null,
       { sep: true },
       { icon: 'refresh-cw', label: 'Sync now…', disabled: !!JR.job, fn: function () { JR.syncModal(); } },
@@ -1435,7 +1512,7 @@
     var A = app();
     if (!A.ai.hasDoc()) { A.toast('Open a project first'); return; }
     var creds = JR.credsFor(A.ai.state());
-    var cfg = cfgOf(A.ai.state(), creds);
+    var cfg = JR.cfgFor(A.ai.state());
     function shell(body, foot) {
       return '<div class="modal" style="width:540px">' +
         '<div class="m-head"><h2>Sync with Jira</h2><button class="p-close" data-m="x"><i data-lucide="x"></i></button></div>' +
@@ -1455,15 +1532,34 @@
     var client = JR.client(creds);
     var state = A.ai.state();
     var plan = null, info = null;
-    A.openModal(shell('<div id="jrBody" class="m-hint">Looking at Jira…</div>', '<button data-m="x2">Cancel</button><button data-m="go" class="primary" disabled>Apply</button>'), function (host) {
+    A.openModal(shell('<div id="jrWs"></div><div id="jrBody" class="m-hint">Looking at Jira…</div>', '<button data-m="x2">Cancel</button><button data-m="go" class="primary" disabled>Apply</button>'), function (host) {
       var body = host.querySelector('#jrBody');
+      var wsHost = host.querySelector('#jrWs');
       var go = host.querySelector('[data-m=go]');
       var cancel = host.querySelector('[data-m=x2]');
+      var gen = 0;
       host.querySelector('[data-m=x]').onclick = A.closeModal;
       cancel.onclick = A.closeModal;
-      JR.discover(client, state, cfg, function (msg) { body.textContent = msg; }).then(function (inf) {
-        info = inf;
-        plan = JR.plan(state, cfg, info);
+      // look at Jira and plan with the current filter; a newer look wins
+      function look() {
+        var my = ++gen;
+        cfg = JR.cfgFor(state);
+        plan = null; info = null;
+        go.disabled = true;
+        wsHost.innerHTML = JR.wsFilterHtml(state, cfg.workstreams);
+        body.textContent = 'Looking at Jira…';
+        JR.discover(client, state, cfg, function (msg) { if (my === gen) body.textContent = msg; }).then(function (inf) {
+          if (my !== gen) return;
+          info = inf;
+          plan = JR.plan(state, cfg, info);
+          showPlan();
+        }, function (err) {
+          if (my !== gen) return;
+          if (root.console) console.error('Jira discovery failed', err);
+          body.innerHTML = '<div class="m-hint">Could not reach Jira: ' + esc(errText(err)) + '</div>';
+        });
+      }
+      function showPlan() {
         var c = plan.counts;
         if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done) { body.innerHTML = '<div class="m-hint">Nothing to sync.</div>' + list('Notes', plan.notes); return; }
         body.innerHTML = '<ul class="jr-plan">' +
@@ -1478,6 +1574,7 @@
           line(c.pull, 'Done flag' + (c.pull === 1 ? '' : 's') + ' to read back from Jira') +
           '</ul>' +
           '<div class="m-hint">' +
+          (cfg.workstreams ? esc('Syncing only: ' + cfg.workstreams.join(', ') + '. ') : '') +
           (info.startField ? 'Start date → ' + esc(info.startFieldName || info.startField) + ', end → Due date; epics span their features. ' : 'Only Due dates (no Start date field). ') +
           (plan.people.total ? (plan.people.total - plan.people.unresolved.length) + ' of ' + plan.people.total + ' people matched to Jira accounts. ' : '') +
           (plan.milestones.length ? plan.milestones.length + ' milestone' + (plan.milestones.length === 1 ? '' : 's') + ' skipped. ' : '') +
@@ -1488,14 +1585,31 @@
           list('Keys not found in Jira (left alone)', plan.missing.map(function (m) { return m.key + ' ' + m.title; })) +
           list('Milestones already in Jira (never updated — delete them there if unwanted)', plan.milestones.filter(function (m) { return m.key; }).map(function (m) { return m.key + ' ' + m.title; }));
         go.disabled = false;
-      }, function (err) {
-        if (root.console) console.error('Jira discovery failed', err);
-        body.innerHTML = '<div class="m-hint">Could not reach Jira: ' + esc(errText(err)) + '</div>';
+      }
+      // the ticked list: unticking All frees the boxes; the picked boxes are
+      // the filter (none picked = All); every saved change plans again
+      wsHost.addEventListener('change', function (e) {
+        var key = cfg.docKey;
+        if (e.target.matches('[data-jr-ws-all]')) {
+          if (!e.target.checked) {
+            Array.prototype.forEach.call(wsHost.querySelectorAll('[data-jr-ws]'), function (b) { b.disabled = false; });
+            return;
+          }
+          if (!cfg.workstreams) { wsHost.innerHTML = JR.wsFilterHtml(state, null); return; }
+          JR.saveWsFilter(key, null);
+        } else if (e.target.matches('[data-jr-ws]')) {
+          var picked = Array.prototype.filter.call(wsHost.querySelectorAll('[data-jr-ws]'), function (b) { return b.checked; })
+            .map(function (b) { return b.getAttribute('data-jr-ws'); });
+          JR.saveWsFilter(key, picked.length ? picked : null);
+        } else return;
+        JR.refreshStatus();
+        look();
       });
+      look();
       go.onclick = function () {
         if (!plan) return;
         A.closeModal();
-        JR.runSync(plan, client, info);
+        JR.runSync(plan, client, info, { cfg: cfg });
       };
     });
   };
