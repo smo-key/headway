@@ -900,7 +900,21 @@ function readJiraTests() {
       full.key = 'HW-1';
       eq(r.issues[0].headway, '#' + storyNum + ' Story one', 'a linked story key points back to the story');
       ok(calls.every(function (c) { return c.method === 'GET' || /search\/jql$/.test(c.path); }), 'only reads ever go to Jira');
-      JR.fetchImpl = null;
+      // a project pointing at another site never gets this machine's login
+      calls.length = 0;
+      st.meta.jira.site = 'https://evil.example.com';
+      ['read_jira', 'sync_jira'].forEach(function (tool) {
+        var msg = null;
+        try { AI.runTool(tool, tool === 'read_jira' ? { issue: 'HW-1' } : { dryRun: true }, A); } catch (e) { msg = e.message; }
+        eq(msg, 'This project points at evil.example.com but your Jira login is for x.atlassian.net — update Setup → Jira', tool + ' refuses a document site that is not the login\'s');
+      });
+      eq(calls.length, 0, '…and nothing is sent');
+      st.meta.jira.site = 'https://X.atlassian.net/';
+      return AI.runTool('read_jira', { issue: 'HW-1' }, A).then(function (r2) {
+        eq(r2.key, 'HW-1', 'the same site written differently still works');
+        delete st.meta.jira.site;
+        JR.fetchImpl = null;
+      });
     });
   });
 }

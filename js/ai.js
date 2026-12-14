@@ -816,6 +816,7 @@
     if (!JR || !JR.readJira) throw new Error('the Jira module is not loaded');
     var state = A && A.ai && A.ai.hasDoc() ? A.ai.state() : null;
     var creds = JR.credsFor(state);
+    if (creds.error) throw new Error(creds.error);
     if (!creds.site || !creds.email || !creds.token) throw new Error('Jira is not connected on this machine — the user sets site, email and API token in Setup → Jira Integration');
     if (!root.__TAURI__ && !JR.fetchImpl) throw new Error('reading Jira needs the desktop app — Jira Cloud blocks calls from a browser page');
     var links = {};
@@ -838,6 +839,7 @@
     var JR = root.HeadwayJira;
     if (!JR) throw new Error('the Jira module is not loaded');
     var creds = JR.credsFor(state);
+    if (creds.error) throw new Error(creds.error);
     var cfg = JR.cfgFor(state);
     if (!creds.site || !creds.email || !creds.token) throw new Error('Jira is not connected on this machine — the user sets site, email and API token in Setup → Jira Integration');
     if (!cfg.project) throw new Error('no Jira project key is mapped — set it in Setup → Jira Integration (or update_project meta/jira/project)');

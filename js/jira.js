@@ -1563,14 +1563,31 @@
   // sync code above stays untouched.
   var ADF_LISTS = { bulletList: 1, orderedList: 1, taskList: 1 };
   var ADF_INLINE = { text: 1, hardBreak: 1, mention: 1, emoji: 1, status: 1, date: 1, inlineCard: 1 };
+  JR.ADF_MAX_DEPTH = 50; // deeper than this, the rest is emitted as flat text
   function adfIsInline(n) { return !!(n && ADF_INLINE[n.type]); }
-  function adfInline(nodes) {
+  // a node's children, holes (null / undefined) dropped
+  function adfKids(n) { return n && Array.isArray(n.content) ? n.content.filter(function (c) { return c != null; }) : []; }
+  // every text in a subtree, space-joined, without recursion (a runaway tail)
+  function adfFlat(n) {
+    var out = [], stack = [n];
+    while (stack.length) {
+      var x = stack.pop();
+      if (!x || typeof x !== 'object') continue;
+      if (typeof x.text === 'string' && x.text) out.push(x.text);
+      else if (x.attrs && typeof x.attrs.text === 'string' && x.attrs.text) out.push(x.attrs.text);
+      var k = adfKids(x);
+      for (var i = k.length - 1; i >= 0; i--) stack.push(k[i]);
+    }
+    return out.join(' ');
+  }
+  function adfInline(nodes, lv) {
     return (nodes || []).map(function (n) {
       if (!n) return '';
       var a = n.attrs || {};
       if (n.type === 'text') {
         var s = n.text || '', href = null;
         (n.marks || []).forEach(function (m) {
+          if (!m) return;
           if (m.type === 'code') s = '`' + s + '`';
           else if (m.type === 'strong') s = '**' + s + '**';
           else if (m.type === 'em') s = '*' + s + '*';
@@ -1584,65 +1601,74 @@
       if (n.type === 'mention') { var nm = String(a.text || a.id || ''); return nm.charAt(0) === '@' ? nm : '@' + nm; }
       if (n.type === 'emoji') return a.text || a.shortName || '';
       if (n.type === 'status') return '[' + (a.text || '') + ']';
-      if (n.type === 'date') return a.timestamp ? new Date(+a.timestamp).toISOString().slice(0, 10) : '';
+      if (n.type === 'date') { var dt = new Date(+a.timestamp); return a.timestamp && !isNaN(dt.getTime()) ? dt.toISOString().slice(0, 10) : ''; }
       if (n.type === 'inlineCard') return a.url || '';
-      return n.content ? adfInline(n.content) : '';
+      if (lv > JR.ADF_MAX_DEPTH) return adfFlat(n);
+      return adfInline(adfKids(n), lv + 1);
     }).join('');
   }
-  function adfList(n, depth) {
+  function adfList(n, depth, lv) {
+    if (lv > JR.ADF_MAX_DEPTH) return [new Array(depth + 1).join('  ') + adfFlat(n)];
     var lines = [], pad = new Array(depth + 1).join('  '), num = +((n.attrs || {}).order) || 1;
-    (n.content || []).forEach(function (item) {
-      if (ADF_LISTS[item.type]) { lines = lines.concat(adfList(item, depth + 1)); return; }
+    adfKids(n).forEach(function (item) {
+      if (ADF_LISTS[item.type]) { lines = lines.concat(adfList(item, depth + 1, lv + 1)); return; }
       var marker = n.type === 'orderedList' ? (num++) + '. ' : n.type === 'taskList' ? ((item.attrs && item.attrs.state) === 'DONE' ? '☑ ' : '☐ ') : '- ';
-      var kids = item.content || [];
+      var kids = adfKids(item);
       if (kids.some(adfIsInline)) kids = [{ type: 'paragraph', content: kids }]; // a taskItem holds inline nodes
       var first = true;
       kids.forEach(function (c) {
-        if (ADF_LISTS[c.type]) { lines = lines.concat(adfList(c, depth + 1)); return; }
-        lines.push(pad + (first ? marker : '  ') + adfBlock(c).split('\n').join('\n' + pad + '  '));
+        if (ADF_LISTS[c.type]) { lines = lines.concat(adfList(c, depth + 1, lv + 1)); return; }
+        lines.push(pad + (first ? marker : '  ') + adfBlock(c, lv + 1).split('\n').join('\n' + pad + '  '));
         first = false;
       });
       if (first) lines.push(pad + marker.replace(/\s+$/, ''));
     });
     return lines;
   }
-  function adfTable(n) {
+  function adfTable(n, lv) {
     var rows = [];
-    (n.content || []).forEach(function (r, i) {
-      var cells = (r.content || []).map(function (c) { return adfBlocks(c.content).join(' ').replace(/\n/g, ' ').replace(/\|/g, '\\|'); });
+    adfKids(n).forEach(function (r) {
+      var rc = adfKids(r);
+      var cells = rc.map(function (c) { return adfBlocks(adfKids(c), lv + 1).join(' ').replace(/\n/g, ' ').replace(/\|/g, '\\|'); });
       rows.push('| ' + cells.join(' | ') + ' |');
-      var head = (r.content || []).length && r.content.every(function (c) { return c.type === 'tableHeader'; });
-      if (i === 0 && head) rows.push('|' + cells.map(function () { return ' --- '; }).join('|') + '|');
+      var head = rc.length && rc.every(function (c) { return c.type === 'tableHeader'; });
+      if (rows.length === 1 && head) rows.push('|' + cells.map(function () { return ' --- '; }).join('|') + '|');
     });
     return rows.join('\n');
   }
-  function adfBlock(n) {
+  function adfBlock(n, lv) {
     if (!n) return '';
+    lv = lv || 0;
+    if (lv > JR.ADF_MAX_DEPTH) return adfFlat(n);
     var a = n.attrs || {};
-    if (n.type === 'paragraph') return adfInline(n.content);
-    if (n.type === 'heading') return new Array(Math.min(6, Math.max(1, +a.level || 1)) + 1).join('#') + ' ' + adfInline(n.content);
-    if (ADF_LISTS[n.type]) return adfList(n, 0).join('\n');
-    if (n.type === 'codeBlock') return '```' + (a.language || '') + '\n' + adfInline(n.content) + '\n```';
-    if (n.type === 'blockquote') return adfBlocks(n.content).join('\n\n').split('\n').map(function (l) { return l ? '> ' + l : '>'; }).join('\n');
+    if (n.type === 'paragraph') return adfInline(adfKids(n), lv + 1);
+    if (n.type === 'heading') return new Array(Math.min(6, Math.max(1, +a.level || 1)) + 1).join('#') + ' ' + adfInline(adfKids(n), lv + 1);
+    if (ADF_LISTS[n.type]) return adfList(n, 0, lv + 1).join('\n');
+    if (n.type === 'codeBlock') return '```' + (a.language || '') + '\n' + adfInline(adfKids(n), lv + 1) + '\n```';
+    if (n.type === 'blockquote') return adfBlocks(adfKids(n), lv + 1).join('\n\n').split('\n').map(function (l) { return l ? '> ' + l : '>'; }).join('\n');
     if (n.type === 'rule') return '---';
-    if (n.type === 'table') return adfTable(n);
+    if (n.type === 'table') return adfTable(n, lv + 1);
     if (n.type === 'mediaSingle' || n.type === 'mediaGroup' || n.type === 'media') return '[attachment]';
     if (n.type === 'blockCard' || n.type === 'embedCard') return a.url || '';
-    if (adfIsInline(n)) return adfInline([n]);
-    if (n.content) return n.content.some(adfIsInline) ? adfInline(n.content) : adfBlocks(n.content).join('\n\n');
-    return '';
+    if (adfIsInline(n)) return adfInline([n], lv + 1);
+    var kids = adfKids(n);
+    var body = kids.some(adfIsInline) ? adfInline(kids, lv + 1) : adfBlocks(kids, lv + 1).join('\n\n');
+    // expand / nestedExpand: keep the title as a bold line
+    if ((n.type === 'expand' || n.type === 'nestedExpand') && a.title) return '**' + a.title + '**' + (body ? '\n\n' + body : '');
+    return body;
   }
-  function adfBlocks(nodes) {
-    return (nodes || []).map(adfBlock).filter(function (s) { return s !== ''; });
+  function adfBlocks(nodes, lv) {
+    return (nodes || []).map(function (n) { return adfBlock(n, lv); }).filter(function (s) { return s !== ''; });
   }
   // Atlassian Document Format -> plain text with light markdown: headings,
   // lists (task items ☐ / ☑), code, links "text (url)", mentions "@name",
-  // tables as pipe rows. A v2 string passes through.
+  // tables as pipe rows, expand titles in bold. A v2 string passes through.
+  // Null children are skipped; past JR.ADF_MAX_DEPTH levels the rest is flat text.
   JR.adfToText = function (adf) {
     if (adf == null) return '';
     if (typeof adf === 'string') return adf;
-    if (adf.type === 'doc') return adfBlocks(adf.content).join('\n\n');
-    return adfBlock(adf);
+    if (adf.type === 'doc') return adfBlocks(adfKids(adf), 0).join('\n\n');
+    return adfBlock(adf, 0);
   };
 
   JR.READ_FIELDS = ['summary', 'issuetype', 'status', 'priority', 'assignee', 'reporter', 'created', 'updated', 'duedate',
@@ -1673,6 +1699,39 @@
     if (v.type === 'doc') return JR.adfToText(v);
     var pick = v.displayName || v.name || v.value || v.key;
     return pick != null ? pick : v;
+  }
+  // an extra field's value, held to the description cap
+  function clipValue(v) {
+    if (typeof v === 'string') return clipText(v, JR.READ_DESC_MAX);
+    var j = v == null ? '' : JSON.stringify(v);
+    return j && j.length > JR.READ_DESC_MAX ? clipText(j, JR.READ_DESC_MAX) : v;
+  }
+  // hold a result to JR.READ_BUDGET characters of JSON: drop comments, then
+  // shorten descriptions, then leave issues out (truncated, omitted keys)
+  JR.READ_BUDGET = 100 * 1024;
+  JR.READ_SHORT_DESC = 500;
+  function fitBudget(out, list) {
+    function over() { return JSON.stringify(out).length > JR.READ_BUDGET; }
+    if (!over()) return out;
+    var did = [];
+    if (list.some(function (i) { return i.comments; })) {
+      list.forEach(function (i) { delete i.comments; delete i.commentCount; });
+      did.push('dropped comments (read single issues for them)');
+    }
+    if (over()) {
+      list.forEach(function (i) { if (i.description && i.description.length > JR.READ_SHORT_DESC) i.description = clipText(i.description, JR.READ_SHORT_DESC); });
+      did.push('shortened descriptions to ' + JR.READ_SHORT_DESC + ' characters');
+    }
+    if (over() && out.issues && out.issues.length > 1) {
+      var omitted = [];
+      while (out.issues.length > 1 && over()) omitted.unshift(out.issues.pop().key);
+      out.truncated = true;
+      out.omitted = omitted;
+      did.push('left out ' + omitted.length + ' issue(s), listed in omitted — narrow the JQL, ask for fewer (maxResults), or read the omitted keys with keys');
+    }
+    out.note = 'Result too large for one reply: ' + did.join('; ') + '.';
+    if (over() && !out.truncated) out.truncated = true;
+    return out;
   }
   function sprintNames(v) {
     return (Array.isArray(v) ? v : [v]).map(function (s) {
@@ -1730,7 +1789,7 @@
       if (total > 5) out.commentCount = total;
     }
     var extra = {};
-    (ctx.extra || []).forEach(function (id) { if (f[id] !== undefined) extra[id] = plainValue(f[id]); });
+    (ctx.extra || []).forEach(function (id) { if (f[id] !== undefined) extra[id] = clipValue(plainValue(f[id])); });
     if (Object.keys(extra).length) out.fields = extra;
     if (ctx.site && out.key) out.url = JR.siteUrl(ctx.site) + '/browse/' + out.key;
     if (ctx.links && out.key && ctx.links[out.key]) out.headway = ctx.links[out.key];
@@ -1777,7 +1836,7 @@
           if (res && res.total != null) out.total = res.total;
           if (res && res.nextPageToken) out.nextPageToken = res.nextPageToken;
           out.issues = issues.map(compact);
-          return out;
+          return fitBudget(out, out.issues);
         });
       }
       // one GET per key (4 in flight, results in the asked order); a missing
@@ -1795,10 +1854,10 @@
       for (var l = 0; l < 4; l++) lanes.push(next());
       return Promise.all(lanes).then(function () {
         var found = got.filter(Boolean);
-        if (mode === 'issue') return found.length ? found[0] : { error: 'Jira has no issue ' + keys[0] + ' (or this login cannot see it)' };
+        if (mode === 'issue') return found.length ? fitBudget(found[0], [found[0]]) : { error: 'Jira has no issue ' + keys[0] + ' (or this login cannot see it)' };
         var out = { issues: found };
         if (missing.length) out.notFound = missing;
-        return out;
+        return fitBudget(out, found);
       });
     }).then(null, function (err) {
       var out = { error: errText(err) };
@@ -1826,10 +1885,31 @@
   };
   // login from this machine + site from the document (older setups kept the
   // site with the login; that still works as a fallback)
+  // the host part of a site, for comparing: no scheme, path, :443, case or trailing dot
+  JR.siteHost = function (site) {
+    var u = JR.siteUrl(site);
+    var m = /^https?:\/\/([^\/?#]*)/i.exec(u);
+    return (m ? m[1] : u).toLowerCase().replace(/^[^@]*@/, '').replace(/:443$/, '').replace(/\.$/, '');
+  };
+  // The login on this machine, for the site it was saved with. The login
+  // goes only to that site: a document naming another site (or a login saved
+  // before logins kept their site) gets no email, token or site — and an
+  // error saying why — so a shared project cannot send the token elsewhere.
   JR.credsFor = function (state) {
     var c = JR.loadCreds();
-    var site = (state && state.meta && state.meta.jira && state.meta.jira.site) || c.site || '';
-    return { site: site, email: c.email || '', token: c.token || '' };
+    var docSite = (state && state.meta && state.meta.jira && state.meta.jira.site) || '';
+    var email = c.email || '', token = c.token || '';
+    if (!email || !token) return { site: JR.siteUrl(c.site || docSite), email: email, token: token };
+    var none = { site: '', email: '', token: '' };
+    if (!c.site) {
+      none.error = 'Your Jira login on this machine is not tied to a Jira site yet — open Setup → Jira Integration, check the site and press Test connection';
+      return none;
+    }
+    if (docSite && JR.siteHost(docSite) !== JR.siteHost(c.site)) {
+      none.error = 'This project points at ' + JR.siteHost(docSite) + ' but your Jira login is for ' + JR.siteHost(c.site) + ' — update Setup → Jira';
+      return none;
+    }
+    return { site: JR.siteUrl(c.site), email: email, token: token };
   };
   function app() { return root.HeadwayApp; }
   function docCfg() { return cfgOf(app().ai.state(), null); }
@@ -2231,8 +2311,9 @@
   };
   JR.wireSettings = function (host) {
     function $(sel) { return host.querySelector(sel); }
+    // the login keeps the site it is for: credsFor sends it nowhere else
     function creds() {
-      return { email: $('#jrEmail').value.trim(), token: $('#jrToken').value.trim() };
+      return { email: $('#jrEmail').value.trim(), token: $('#jrToken').value.trim(), site: JR.siteUrl($('#jrSite').value) };
     }
     ['#jrEmail', '#jrToken'].forEach(function (sel) {
       $(sel).addEventListener('change', function () { JR.saveCreds(creds()); });
@@ -2251,6 +2332,8 @@
     ['#jrSite', '#jrProject', '#jrStartField', '#jrPushEpics', '#jrPushStories', '#jrSprints', '#jrAuto'].forEach(function (sel) {
       $(sel).addEventListener('change', function () {
         var m = mapping();
+        // a site typed here, on this machine, moves the login with it
+        if (sel === '#jrSite' && JR.hasCreds()) JR.saveCreds(creds());
         app().ai.commit('jira settings', function (s) {
           var cur = s.meta.jira || {};
           Object.keys(m).forEach(function (k) { cur[k] = m[k]; });
@@ -2340,7 +2423,7 @@
         '<div class="m-foot">' + foot + '</div></div>';
     }
     if (!creds.site || !creds.email || !creds.token || !cfg.project) {
-      A.openModal(shell('<div class="m-hint">Add your Jira login, the site and a project key first.</div>',
+      A.openModal(shell('<div class="m-hint">' + esc(creds.error || 'Add your Jira login, the site and a project key first.') + '</div>',
         '<button data-m="x2">Close</button><button data-m="setup" class="primary">Open Jira settings</button>'), function (host) {
         host.querySelector('[data-m=x]').onclick = A.closeModal;
         host.querySelector('[data-m=x2]').onclick = A.closeModal;

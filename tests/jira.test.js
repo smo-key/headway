@@ -609,7 +609,7 @@ JR.apply(plan, client, null).then(function (result) {
   globalThis.HeadwayApp = { ai: { hasDoc: function () { return true; }, state: function () { return RM.clone(doc); },
     commit: function (label, fn) { labels.push(label); var s = RM.clone(doc); fn(s); doc = s; } },
     toast: function (m) { toasts.push(m); } };
-  JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+  JR.loadCreds = function () { return { site: 'https://x.atlassian.net', email: 'e', token: 't' }; };
   var nk = 300;
   JR.fetchImpl = function (url, opts) {
     var path = url.replace('https://x.atlassian.net', '');
@@ -1248,7 +1248,7 @@ JR.apply(plan, client, null).then(function (result) {
       commitQuiet: function (label, fn) { quiet.push(label); var s = RM.clone(doc); fn(s); doc = s; return true; } },
       toast: function () {} };
     JR.hasCreds = function () { return true; };
-    JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+    JR.loadCreds = function () { return { site: 'https://x.atlassian.net', email: 'e', token: 't' }; };
     JR.fetchImpl = function (url, opts) {
       if (opts.method === 'POST' && /\/rest\/api\/3\/search\/jql$/.test(url)) {
         searched++;
@@ -1329,6 +1329,73 @@ JR.apply(plan, client, null).then(function (result) {
   '| Name | State |\n| --- | --- |\n| A\\|B | done |', 'tables are pipe rows (header separator, pipes escaped)');
   eq(JR.adfToText(doc({ type: 'blockquote', content: [p(t('quoted'))] }, { type: 'rule' }, p({ type: 'status', attrs: { text: 'BLOCKED' } }, t(' '), { type: 'emoji', attrs: { shortName: ':smile:', text: '😄' } }))),
     '> quoted\n\n---\n\n[BLOCKED] 😄', 'quotes, rules, status lozenges and emoji');
+  // robustness: null children, runaway nesting, expand titles
+  eq(JR.adfToText(doc(null, p(t('a'), null), { type: 'bulletList', content: [null, li(null, p(t('b'))), { type: 'listItem' }] },
+    { type: 'table', content: [null, { type: 'tableRow', content: [null, { type: 'tableCell', content: [null, p(t('c'))] }] }] })),
+  'a\n\n- b\n-\n\n| c |', 'null nodes anywhere are skipped');
+  var deep = p(t('bottom'));
+  for (var d = 0; d < 400; d++) deep = { type: 'blockquote', content: [deep] };
+  var flat = JR.adfToText(doc(deep));
+  ok(/bottom/.test(flat) && flat.split('>').length < 70, 'runaway nesting stops recursing and keeps the text');
+  var deepList = { type: 'bulletList', content: [li(p(t('leaf')))] };
+  for (var d2 = 0; d2 < 400; d2++) deepList = { type: 'bulletList', content: [li(p(t('n' + d2)), deepList)] };
+  var flatL = JR.adfToText(doc(deepList));
+  ok(/leaf/.test(flatL) && /n0/.test(flatL), 'deep lists keep every item\'s text');
+  eq(JR.adfToText(doc({ type: 'expand', attrs: { title: 'Details' }, content: [p(t('inside'))] })), '**Details**\n\ninside', 'an expand keeps its title');
+
+  console.log('— credentials only go to the login\'s site');
+  var keepLoad = JR.loadCreds;
+  function docOn(site) { return { meta: { jira: site ? { site: site } : {} } }; }
+  JR.loadCreds = function () { return { site: 'https://x.atlassian.net', email: 'e', token: 't' }; };
+  eq(JR.credsFor(docOn('X.atlassian.net/')), { site: 'https://x.atlassian.net', email: 'e', token: 't' }, 'same host (case, scheme, slash aside) → the login');
+  eq(JR.credsFor(docOn('')).site, 'https://x.atlassian.net', 'no document site → the login\'s site');
+  var bad = JR.credsFor(docOn('https://evil.example.com'));
+  eq([bad.site, bad.email, bad.token], ['', '', ''], 'another site gets no email, token or site');
+  eq(bad.error, 'This project points at evil.example.com but your Jira login is for x.atlassian.net — update Setup → Jira', '…and says why');
+  ok(JR.credsFor(docOn('https://x.atlassian.net.evil.com')).error, 'a lookalike host is another site');
+  JR.loadCreds = function () { return { email: 'e', token: 't' }; };
+  var unbound = JR.credsFor(docOn('https://x.atlassian.net'));
+  ok(!unbound.token && !unbound.site && /not tied to a Jira site/.test(unbound.error), 'a login saved without a site sends nothing');
+  JR.loadCreds = function () { return {}; };
+  ok(!JR.credsFor(docOn('https://x.atlassian.net')).error, 'no login, no error (callers say "not connected")');
+  JR.loadCreds = keepLoad;
+
+  console.log('— read_jira result budget');
+  var bigText = new Array(3901).join('d');
+  function bigIssue(n) {
+    var body = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: bigText }] }] };
+    return { key: 'HW-' + n, fields: { summary: 'S' + n, description: body, customfield_1: new Array(9001).join('x'),
+      comment: { total: 5, comments: [1, 2, 3, 4, 5].map(function () { return { author: { displayName: 'A' }, body: body }; }) } } };
+  }
+  function fakeClient(issues) {
+    return { get: function (path) { return path === '/rest/api/3/field' ? Promise.resolve([]) : Promise.resolve(issues[0]); },
+      post: function () { return Promise.resolve({ issues: issues, nextPageToken: 'n2' }); } };
+  }
+  var fifty = []; for (var b = 1; b <= 50; b++) fifty.push(bigIssue(b));
+  return JR.readJira(fakeClient(fifty.slice(0, 1)), { issue: 'HW-1', fields: ['customfield_1'] }, { site: 'budget-a' }).then(function (one) {
+    eq(one.fields.customfield_1.length < 4100 && /truncated/.test(one.fields.customfield_1), true, 'extra field values are clipped like descriptions');
+    ok(one.comments.length === 5, 'a single issue under budget keeps its comments');
+    return JR.readJira(fakeClient(fifty.slice(0, 12)), { jql: 'x', comments: true }, { site: 'budget-a' });
+  }).then(function (mid) {
+    var size = JSON.stringify(mid).length;
+    ok(size <= JR.READ_BUDGET, 'result fits the budget (' + size + ')');
+    eq(mid.issues.length, 12, 'every issue still there');
+    ok(mid.issues.every(function (i) { return !i.comments; }), 'comments are dropped first');
+    ok(mid.issues[0].description.length === 3900, 'descriptions untouched when dropping comments was enough');
+    ok(/comments/.test(mid.note || ''), 'a note says what was dropped');
+    ok(!mid.truncated, 'not truncated');
+    return JR.readJira(fakeClient(fifty.slice(0, 30)), { jql: 'x', comments: true }, { site: 'budget-a' });
+  }).then(function (more) {
+    ok(JSON.stringify(more).length <= JR.READ_BUDGET, 'fits after shortening descriptions');
+    eq(more.issues.length, 30, '…with every issue');
+    ok(more.issues[0].description.length < 1000, 'descriptions shortened second');
+    return JR.readJira(fakeClient(fifty), { jql: 'x', fields: ['customfield_1'], maxResults: 50 }, { site: 'budget-a' });
+  }).then(function (all) {
+    ok(JSON.stringify(all).length <= JR.READ_BUDGET, 'fits after dropping issues');
+    ok(all.truncated === true && all.issues.length < 50 && all.issues.length > 0, 'issues stop being added, truncated: true');
+    eq(all.omitted.length + all.issues.length, 50, 'the left-out keys are listed');
+    ok(/narrow the JQL|maxResults/.test(all.note), 'the note says to narrow the JQL or page smaller');
+  });
 }).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

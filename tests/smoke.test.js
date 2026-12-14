@@ -3341,7 +3341,7 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
 
 // ---------------------------------------------------------------- Jira login stays on this machine
 {
-  window.HeadwayJira.saveCreds({ email: 'me@example.com', token: 'SECRET-TOKEN-123' });
+  window.HeadwayJira.saveCreds({ email: 'me@example.com', token: 'SECRET-TOKEN-123', site: 'https://x.atlassian.net' });
   window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira = { site: 'https://x.atlassian.net', project: 'HW' }; })");
   const docJson = JSON.stringify(state());
   const uiJson = window.localStorage.getItem('headway-ui-v1') || '';
@@ -3350,6 +3350,27 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(uiJson.indexOf('SECRET-TOKEN-123') === -1, 'the Jira token is not in the UI snapshot that the file carries');
   ok(docJson.indexOf('x.atlassian.net') !== -1, 'the site and project are shared through the document');
   ok(window.HeadwayJira.credsFor(state()).site === 'https://x.atlassian.net', 'the login pairs with the document site');
+  window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira.site = 'https://other.atlassian.net'; })");
+  const other = window.HeadwayJira.credsFor(state());
+  ok(!other.token && !other.email && /other\.atlassian\.net/.test(other.error || ''), 'a document on another site gets no login');
+  window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira.site = 'https://x.atlassian.net'; })");
+  // the settings card saves the login with the site it is for
+  window.localStorage.removeItem('headway-jira-v1');
+  window.HeadwayApp.openSetup('jira');
+  const jrEmail = doc.querySelector('#jrEmail'), jrToken = doc.querySelector('#jrToken'), jrSite = doc.querySelector('#jrSite');
+  ok(!!(jrEmail && jrToken && jrSite), 'the Jira settings card is open');
+  if (jrEmail && jrToken && jrSite) {
+    jrEmail.value = 'me@example.com'; jrToken.value = 'TOK';
+    jrToken.dispatchEvent(new window.Event('change', { bubbles: true }));
+    ok(window.HeadwayJira.loadCreds().site === 'https://x.atlassian.net', 'a login typed in Setup is tied to the site shown there');
+    const jrSite2 = doc.querySelector('#jrSite');
+    jrSite2.value = 'moved.atlassian.net';
+    jrSite2.dispatchEvent(new window.Event('change', { bubbles: true }));
+    ok(window.HeadwayJira.loadCreds().site === 'https://moved.atlassian.net', 'changing the site in Setup moves the login with it');
+    ok(window.HeadwayJira.credsFor(state()).token === 'TOK', '…so the project and login agree');
+  }
+  window.eval("HeadwayApp.ai.commit('jira settings', function (s) { s.meta.jira.site = 'https://x.atlassian.net'; })");
+  click(doc.querySelector('#viewTabs [data-view="planning"]'));
   window.localStorage.removeItem('headway-jira-v1');
   // the per-person workstream filter keys on the open document; the browser build has one
   ok(window.HeadwayApp.ai.docKey() === 'local', 'the browser build keys the Jira filter as local');
