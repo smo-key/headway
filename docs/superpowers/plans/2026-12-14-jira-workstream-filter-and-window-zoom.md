@@ -1,0 +1,132 @@
+# Jira workstream filter + window zoom — Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Let each person narrow Jira sync to chosen workstreams (per machine, per document), and add whole-app zoom on ⌘+ / ⌘− / ⌘0 in the desktop app.
+
+**Architecture:** The filter is `cfg.workstreams` (null = all). `JR.plan`, `JR.keysOf`, `JR.peopleOf` and `JR.fingerprint` honour it. One helper, `JR.cfgFor(state)`, builds cfg for every sync path (dialog, auto-sync, AI tool). The choice is kept in localStorage, keyed by document. Zoom uses Tauri 2's webview `setZoom`, with the level in localStorage. The Planning timeline zoom moves to ⌥⌘+ / ⌥⌘−.
+
+**Tech Stack:** Plain ES5 browser JS (IIFE modules on `window`), Tauri 2, Node test scripts (`make test`), jsdom smoke test.
+
+**Spec:** `docs/superpowers/specs/2026-12-14-jira-workstream-filter-and-window-zoom-design.md`
+
+## Global Constraints
+
+- ES5 style like the surrounding code (`var`, `function`, no arrow functions or modules) in `js/*.js`.
+- The workstream filter is **never written into the document**. Only localStorage holds it.
+- Unfiltered (All) sync behaves exactly as today, including the existing `JR.fingerprint(state)` value. Existing documents must not suddenly show "Changes since the last sync".
+- Zoom steps: `[0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]`. Default 1.
+- Keys: app zoom ⌘+ / ⌘− / ⌘0 (Ctrl on Windows/Linux; `=`/`+`/NumpadAdd, `-`/`_`/NumpadSubtract, `0`/Numpad0). Timeline zoom ⌥⌘+ / ⌥⌘−. All are inert while a dialog is open (`modalHost.hidden` false).
+- In a plain browser (`!window.__TAURI__`), Headway does not handle ⌘+ / ⌘− / ⌘0, and the View menu has no app-zoom items.
+- Other sessions may be editing this tree. Work in a worktree branch, never `git stash`, and commit only your own files.
+
+## Review Focus
+
+1. **Two people with different filters on one shared document.** Auto-sync must not ping-pong or go silent. Each filter keeps its own "synced" fingerprint, held locally. A teammate's sync of their slice must not make yours look clean, and vice versa. *(Task 2 test: `fingerprint` differs by scope; Task 3: filtered synced hash goes to localStorage, not `meta.jira.syncedHash`.)*
+2. **A blocker outside the filter that has a Jira key.** The link is still created (apply resolves `blockerKey`). One without a key is skipped, and the preview shows a note. *(Task 2 tests.)*
+3. **Items with no workstream.** They belong to the default workstream (`RM.defaultWsName(state)`), and ticking that name includes them. *(Task 2 test.)*
+4. **Widening the filter in an open Sync dialog.** Discovery has to run again. Otherwise newly in-scope keyed items aren't in `info.remote` and get reported as "missing in Jira". *(Task 3: re-discover on change.)*
+5. **Timeline drag accuracy at 150% zoom in the desktop build.** This is a manual check, because jsdom can't exercise it. *(Task 4 final step.)*
+
+---
+
+### Task 1: Set up a worktree
+
+- [ ] **Step 1:** Use superpowers:using-git-worktrees to create branch `feat/jira-ws-filter-zoom` from `main`. The main tree has someone else's uncommitted edits in `js/app.js` and `tests/smoke.test.js`. Don't touch or carry them.
+- [ ] **Step 2:** Run `make test` in the worktree. Expected: all four suites pass (the baseline).
+
+### Task 2: Scope the sync plan to workstreams (`js/jira.js`, pure functions)
+
+**Files:**
+- Modify: `js/jira.js`: `JR.plan` (~266–409), `JR.keysOf` / `JR.peopleOf` (~412–435), apply link step (~781–790), `JR.fingerprint` (~939)
+- Test: `tests/jira.test.js`
+
+**Interfaces (produces):**
+- `cfg.workstreams`: `null` (all) or `string[]` of workstream names.
+- `JR.wsOf(state, it) -> string`: `it.workstream || RM.defaultWsName(state)`.
+- `JR.wsOptions(state) -> string[]`: the document's workstreams in display order (`state.wsOrder`, then any referenced name not in it, with the default workstream last). No duplicates.
+- `JR.normWsFilter(state, list) -> string[] | null`: keeps only names in `JR.wsOptions(state)`. Returns `null` when `list` is null/not an array or nothing valid is left.
+- `JR.inScope(state, cfg, it) -> boolean`: true when `cfg.workstreams` is null or contains `JR.wsOf(state, it)`.
+- `JR.fingerprint(state, ws?)`: with `ws` (an array), hashes only in-scope items, plus `epicJira` as today. Without it, the result is identical to today's.
+- Plan link entries gain an optional `blockerKey` (the out-of-scope blocker's existing Jira key).
+
+- [ ] **Step 1: Write failing tests** in `tests/jira.test.js`. Build a state with workstreams `Data` (items a, d), `Web` (item e, `jiraKey: 'HW-40'`), `Web` (item f, no key) and one item g with no workstream. Item a depends on e and on f. Item g depends on nothing. Epic `Shared` is used by a and e.
+  - `plan with workstreams ['Data']`: `features`+`updates` ids ⊆ {a, d}, and no entry for e/f/g.
+  - `out-of-scope blocker with key links`: `plan.links` has `{ blockerId: e.id, blockedId: a.id, blockerKey: 'HW-40' }`.
+  - `out-of-scope blocker without key is noted`: no link from f, and `plan.notes` includes a string containing `#<f.num>` and `not synced yet`.
+  - `epic dates cover whole plan`: with `epicJira: { Shared: 'HW-2' }`, the `Shared` update's `duedate` equals `JR.epicSpan(state, 'Shared').end` (which includes e's dates).
+  - `pulls only in scope`: a remote showing e as done yields no pull for e.
+  - `default workstream`: `cfg.workstreams = [RM.defaultWsName(state)]` → only g in scope.
+  - `normWsFilter`: `['Data', 'Gone']` → `['Data']`, `['Gone']` → `null`, `null` → `null`.
+  - `keysOf / peopleOf scoped`: with `['Data']`, `JR.keysOf` excludes `'HW-40'`.
+  - `fingerprint compat`: `JR.fingerprint(state)` equals `JR.fingerprint(state, null)`. A change to item e changes `JR.fingerprint(state)` but not `JR.fingerprint(state, ['Data'])`.
+- [ ] **Step 2:** Run `NODE_PATH=./node_modules node tests/jira.test.js`. Expected: the new assertions fail (`JR.normWsFilter is not a function`, etc.).
+- [ ] **Step 3: Implement.** In `JR.plan`, filter `work` with `JR.inScope` (milestones are handled as before). Item-level links: an in-scope `it` whose dep is outside `workId` is pushed with `blockerKey: dep.jiraKey` when the dep has a key and isn't a milestone. Otherwise, add the note `'#' + it.num + ' is blocked by #' + dep.num + ' (' + JR.wsOf(state, dep) + '), not synced yet — link skipped'`. Story links do the same using `ref.st.jiraKey`. In apply's link step, resolve the blocker as `keyOf[l.blockerId] || l.blockerKey`. `keysOf`/`peopleOf` skip out-of-scope items. The epic create/update logic already keys off `work` and uses whole-plan `JR.epicSpan`, so leave it.
+- [ ] **Step 4:** Run `make test`. Expected: all pass.
+- [ ] **Step 5:** Commit `js/jira.js tests/jira.test.js` with the message `feat(jira): scope sync plan to chosen workstreams`.
+
+### Task 3: Per-person filter storage, wiring and UI
+
+**Files:**
+- Modify: `js/jira.js`: storage helpers near `JR.loadCreds` (~1012), `JR.status` (~972), `runSync` hash write (~1079), `autoDue`/`autoTick` (~1125–1150), `statusMenu` (~1203), `syncModal` (~1390)
+- Modify: `js/ai.js:779-780` (use `JR.cfgFor`)
+- Modify: `js/app.js`: capture docId in the bundle-open path (~1230; `res.headway.docId`), clear it where `bundleMarker` is cleared (~1333), expose `HeadwayApp.ai.docKey()` (~14481)
+- Modify: `css/app.css`, for the ticked list only
+- Test: `tests/jira.test.js` (storage with a stub `localStorage`), `tests/smoke.test.js` (the dialog list renders)
+
+**Interfaces:**
+- Consumes: everything Task 2 produces.
+- Produces:
+  - `HeadwayApp.ai.docKey() -> string`: `docId + '/' + activePlanId` for an open project, otherwise `'local'`.
+  - `JR.WS_KEY = 'headway-jira-ws-v1'`. Its localStorage value is `{ [docKey]: { ws: string[]|null, synced: string|null } }`.
+  - `JR.loadWsFilter(docKey) -> string[]|null`, `JR.saveWsFilter(docKey, list|null)`. Saving `null` removes the entry.
+  - `JR.cfgFor(state) -> cfg` = `cfgOf(state, JR.credsFor(state))` with `workstreams = JR.normWsFilter(state, JR.loadWsFilter(docKey))`.
+  - `JR.syncedHash(state, cfg) -> string|null`: `meta.jira.syncedHash` when `cfg.workstreams` is null, otherwise the local entry's `synced`.
+  - `JR.markSynced(cfg, fp)`: when filtered, writes the local `synced`. When unfiltered, the caller keeps writing `meta.jira.syncedHash` as today.
+
+- [ ] **Step 1: Write failing tests.** In `tests/jira.test.js`, set a stub `global.localStorage`. Test that `saveWsFilter('d/p', ['Data'])` then `loadWsFilter('d/p')` returns `['Data']`, while another docKey returns `null`. Test that a filtered `JR.syncedHash` reads the local entry and leaves `meta.jira.syncedHash` alone. In `tests/smoke.test.js`, open the Sync dialog in the state where the login is missing, and check that nothing throws. Also check that `HeadwayApp.ai.docKey()` returns `'local'` in the browser build.
+- [ ] **Step 2:** Run `make test`. Expected: the new assertions fail.
+- [ ] **Step 3: Implement storage and wiring.** Replace every `cfgOf(state, creds)` used for syncing (`autoTick`, `syncModal`, `ai.js syncJira`) with `JR.cfgFor(state)`. In `autoDue`, `JR.status` and both places that record a sync, compare and store with `JR.fingerprint(state, cfg.workstreams)` through `JR.syncedHash` / `JR.markSynced`. A filtered sync never writes `meta.jira.syncedHash`. It still writes `lastSync` / `lastErrors` / last result.
+- [ ] **Step 4: Implement the UI.**
+  - **Sync dialog:** a "Workstreams" block above the plan body. It has an "All workstreams" checkbox (checked when the filter is null) and one checkbox per `JR.wsOptions(state)` name, disabled while All is checked. Any change saves through `JR.saveWsFilter` and **re-runs discovery and planning** (the same code path as opening the dialog). Unticking everything means All.
+  - **Plan summary hint:** prepend `'Syncing only: ' + names.join(', ') + '. '` when filtered.
+  - **`statusMenu`:** add a disabled line `'Syncing: ' + names.join(', ')` under the detail line when filtered.
+- [ ] **Step 5:** Run `make test`. Expected: all pass. Then manually check in the desktop or browser build that the dialog shows the list, toggling re-plans, and the filter is still there after a reload.
+- [ ] **Step 6:** Commit `js/jira.js js/ai.js js/app.js css/app.css tests/jira.test.js tests/smoke.test.js` with the message `feat(jira): per-person workstream filter for sync`.
+
+### Task 4: Whole-app window zoom
+
+**Files:**
+- Modify: `src-tauri/capabilities/default.json` (add `"core:webview:allow-set-webview-zoom"`)
+- Modify: `js/desktop.js`: zoom helpers on `HeadwayDesktop`, applied at startup
+- Modify: `js/app.js`: key routing (~14616–14621), View menu (~10516–10518)
+- Modify: `README.md:88`, `CHANGELOG.md` (an Unreleased entry)
+- Test: `tests/smoke.test.js`
+
+**Interfaces (produces):**
+- `HeadwayDesktop.ZOOM_STEPS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]`, `HeadwayDesktop.ZOOM_KEY = 'headway-zoom-v1'`.
+- `HeadwayDesktop.zoomLevel() -> number`: the saved level (default 1; values not in the steps snap to the nearest step).
+- `HeadwayDesktop.setZoom(level) -> Promise<number>`: snaps, calls `window.__TAURI__.webview.getCurrentWebview().setZoom(level)`, saves, and resolves with the applied level.
+- `HeadwayDesktop.zoomStep(dir) -> Promise<number>`: `dir` ∈ {1, -1, 0}; 0 resets to 1. It clamps at both ends.
+
+- [ ] **Step 1: Write failing smoke tests** in `tests/smoke.test.js`. Stub `window.HeadwayDesktop = { zoomStep: (d) => { calls.push(d); return Promise.resolve(1); }, zoomLevel: () => 1 }` and `window.__TAURI__ = {}` before boot. If boot can't take the stub, set the stub after boot and before dispatching. On Planning with no modal open:
+  - `⌘=` → `calls` is `[1]` and the timeline's week width is unchanged (read it through the app's exposed UI state, or the rendered week header width).
+  - `⌘-` → `-1`, `⌘0` → `0`.
+  - `⌥⌘=` → the timeline week width grows and `calls` is unchanged.
+  - With a dialog open, `⌘=` → no call.
+  - The View menu has "Zoom In", "Zoom Out" and "Actual Size (100%)" items, and the timeline items show `⌥⌘+` / `⌥⌘−`.
+- [ ] **Step 2:** Run `NODE_PATH=./node_modules node tests/smoke.test.js`. Expected: the new assertions fail.
+- [ ] **Step 3: Implement.**
+  - **`desktop.js`:** add the helpers above. At startup, call `setZoom(zoomLevel())` when the level isn't 1.
+  - **`app.js`:** app zoom applies when `mod && !e.altKey && window.__TAURI__ && window.HeadwayDesktop && modalHost.hidden`, in any view. Timeline zoom becomes `mod && e.altKey && view === 'planning' && modalHost.hidden`. With ⌥ held, `e.key` may be a symbol, so match on `e.code` (`Equal`, `Minus`, `NumpadAdd`, `NumpadSubtract`).
+  - **View menu (desktop only):** "Zoom In" `⌘+`, "Zoom Out" `⌘−`, "Actual Size (NN%)" `⌘0`, where NN is the current level. The timeline items are relabeled "Zoom timeline in/out" with `⌥⌘+` / `⌥⌘−`.
+- [ ] **Step 4:** Update `README.md:88` (timeline zoom: `⌘scroll` or `⌥⌘+` / `⌥⌘−`). Add a CHANGELOG Unreleased entry for both features: the new zoom keys, and the timeline keys moving to ⌥⌘.
+- [ ] **Step 5:** Run `make test`. Expected: all pass.
+- [ ] **Step 6: Manual check in the desktop build** (`npm run dev`):
+  - ⌘+ to 150%; text and bars scale.
+  - Drag and resize a bar: it tracks the cursor exactly. Draw a dependency: it lands on the target.
+  - Quit and relaunch: still 150%.
+  - ⌘0 goes back to 100%.
+  - ⌥⌘+ zooms only the timeline.
+  - Export a PNG at 150%: same size as at 100%.
+- [ ] **Step 7:** Commit `src-tauri/capabilities/default.json js/desktop.js js/app.js tests/smoke.test.js README.md CHANGELOG.md` with the message `feat(desktop): whole-app zoom on ⌘+/⌘−/⌘0; timeline zoom moves to ⌥⌘`.
