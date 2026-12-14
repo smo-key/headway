@@ -138,6 +138,31 @@ async function main() {
   eq(info.docSaved, true, 'fresh from disk = synced');
   eq(b.state().items.length, fixture.items.length, 'item count matches (' + fixture.items.length + ')');
   eq(b.state().phases.length, fixture.phases.length, 'phase count matches');
+
+  section('a slow project open shows a centered loading card');
+  {
+    const realOpen = b.HD.openBundle;
+    let release = null;
+    b.HD.openBundle = function () {
+      const args = arguments;
+      return new Promise((res) => { release = () => res(realOpen.apply(b.HD, args)); });
+    };
+    const opening = b.HA.openBundleDoc(MARKER);
+    ok(await until(() => { const el = b.doc.getElementById('busyOverlay'); return el && !el.hidden; }), 'the loading card shows while the folder is read');
+    const card = b.doc.getElementById('busyOverlay');
+    ok(/Opening “Shared Title”/.test(card.textContent), '…naming the project: ' + card.textContent);
+    eq(card.getAttribute('role'), 'status', '…announced as a status');
+    release();
+    await opening;
+    ok(card.hidden, 'the card goes away once the project is open');
+    // a failed open hides it too
+    b.HD.openBundle = function () { return tick(20).then(() => { throw new Error('nope'); }); };
+    await b.HA.openBundleDoc(MARKER).catch(() => null);
+    ok(card.hidden, 'a failed open hides the card');
+    b.HD.openBundle = realOpen;
+    await b.HA.openBundleDoc(MARKER);
+    ok(card.hidden, 'still hidden after a normal open');
+  }
   eq(doc.querySelector('#docTitle').value, fixture.meta.title, 'title shown');
   ok(!doc.body.classList.contains('start'), 'editor entered');
   ok(doc.querySelectorAll('#rows .row.item').length > 50, 'rows rendered (' + doc.querySelectorAll('#rows .row.item').length + ')');

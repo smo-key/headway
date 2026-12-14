@@ -1342,11 +1342,54 @@
     if (docKind === 'bundle') return flushBundle().catch(function () { /* toasted already */ });
     return Promise.resolve();
   }
+  // ---- a centered "Opening …" card while a project folder is read. It
+  // shows only when the read outlasts BUSY_DELAY_MS (no flash on a fast
+  // open) and blocks clicks until it is done. Nested calls count.
+  var BUSY_DELAY_MS = 250;
+  var busyDepth = 0, busyTimer = null;
+  function busyEl() {
+    var el = document.getElementById('busyOverlay');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'busyOverlay';
+    el.hidden = true;
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.innerHTML = '<div class="busy-card"><span class="busy-spin" aria-hidden="true"></span><span class="busy-label"></span></div>';
+    document.body.appendChild(el);
+    return el;
+  }
+  function showBusy(label) {
+    busyDepth++;
+    busyEl().querySelector('.busy-label').textContent = label;
+    if (busyDepth > 1) return;
+    clearTimeout(busyTimer);
+    busyTimer = setTimeout(function () { if (busyDepth) busyEl().hidden = false; }, BUSY_DELAY_MS);
+  }
+  function hideBusy() {
+    busyDepth = Math.max(0, busyDepth - 1);
+    if (busyDepth) return;
+    clearTimeout(busyTimer);
+    var el = document.getElementById('busyOverlay');
+    if (el) el.hidden = true;
+  }
+  // runs fn() (a promise) under the loading card
+  function withBusy(label, fn) {
+    showBusy(label);
+    var p;
+    try { p = Promise.resolve(fn()); } catch (e) { p = Promise.reject(e); }
+    return p.then(function (v) { hideBusy(); return v; }, function (err) { hideBusy(); throw err; });
+  }
+  function projectNameOf(marker) {
+    return String(marker || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop().replace(/\.headway$/i, '') || 'project';
+  }
   // marker = the <Project>.headway folder
   function openBundleDoc(marker, planId) {
     if (!window.HeadwayDesktop || !HeadwayDesktop.openBundle) return Promise.resolve(null);
-    return settleCurrentDoc().then(function () {
-      return HeadwayDesktop.openBundle(marker, planId || undefined);
+    return withBusy('Opening “' + projectNameOf(marker) + '”…', function () {
+      return settleCurrentDoc().then(function () {
+        return HeadwayDesktop.openBundle(marker, planId || undefined);
+      });
     }).then(function (res) {
       adoptBundle(res);
       return res;
@@ -1362,7 +1405,9 @@
     resumeInfo = null;
     if (!info || !window.HeadwayDesktop || !HeadwayDesktop.openBundle) return Promise.resolve(null);
     var onStart = document.body.classList.contains('start');
-    return HeadwayDesktop.openBundle(info.marker, info.activePlanId || undefined).then(function (res) {
+    return withBusy('Opening “' + projectNameOf(info.marker) + '”…', function () {
+      return HeadwayDesktop.openBundle(info.marker, info.activePlanId || undefined);
+    }).then(function (res) {
       adoptBundle(res, { stayOnStart: onStart });
       return res;
     }, function (err) {
@@ -1685,9 +1730,11 @@
   function switchPlan(id) {
     if (!window.HeadwayDesktop || !bundleDir || id === activePlanId) return Promise.resolve();
     var prevId = activePlanId;
-    return flushBundle().catch(function () { /* toasted */ }).then(function () {
-      // read AFTER the flush: a project rename it waited for moved the marker
-      return HeadwayDesktop.openBundle(bundleMarker, id);
+    return withBusy('Loading “' + planName(id) + '”…', function () {
+      return flushBundle().catch(function () { /* toasted */ }).then(function () {
+        // read AFTER the flush: a project rename it waited for moved the marker
+        return HeadwayDesktop.openBundle(bundleMarker, id);
+      });
     }).then(function (res) {
       // comparing with the plan being activated: flip the overlay to the one we leave
       var cmp = compareOptId === id ? prevId : compareOptId;

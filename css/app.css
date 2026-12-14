@@ -1341,6 +1341,34 @@ input[type="checkbox"]:focus-visible {
   border: 1px solid var(--modal-edge);
 }
 @keyframes modalIn { from { transform: translateY(-9px) scale(.985); opacity: 0; } }
+
+/* loading card while a project folder is read: centered, blocks clicks
+   (toasts at z 120 stay above it, so a failure still shows) */
+#busyOverlay {
+  position: fixed; inset: 0; z-index: 110;
+  background: var(--backdrop);
+  display: flex; align-items: center; justify-content: center;
+  backdrop-filter: blur(2px);
+  animation: busyIn .18s ease-out;
+}
+#busyOverlay[hidden] { display: none; }
+.busy-card {
+  display: flex; align-items: center; gap: 12px;
+  padding: 16px 22px;
+  background: var(--paper); color: var(--ink);
+  border: 1px solid var(--modal-edge); border-radius: 13px;
+  box-shadow: 0 18px 50px rgba(10, 20, 30, .35);
+  font-size: 14px; font-weight: 500;
+  max-width: 80vw;
+}
+.busy-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.busy-spin {
+  flex: 0 0 auto; width: 18px; height: 18px; border-radius: 50%;
+  border: 2px solid var(--line-2); border-top-color: var(--blue);
+  animation: aiSpin .8s linear infinite;
+}
+@keyframes busyIn { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .busy-spin { animation-duration: 2.4s; } #busyOverlay { animation: none; } }
 .modal.wide { width: 720px; }
 .m-head {
   display: flex; align-items: center; justify-content: space-between;

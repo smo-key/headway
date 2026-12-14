@@ -9,6 +9,10 @@ Format: short sections, bullets, one bold title per notable change —
 
 ## Unreleased
 
+### New
+
+- **A loading card while a project opens**: opening a project folder (or switching plans) that takes more than a moment now shows a centered "Opening “Project”…" card with a spinner, so you know Headway is reading it rather than stuck.
+
 ### Fixed
 
 - **No more "file(s) in the project folder could not be read" for empty OneDrive copies**: OneDrive sometimes leaves an empty conflict copy (ending in your computer's name) beside a file in the project folder. It holds nothing, so Headway now removes it quietly instead of warning on every open.
