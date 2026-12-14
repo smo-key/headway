@@ -817,7 +817,7 @@
       if (plan.notes && plan.notes.length) preview.notes = plan.notes;
       if (plan.people && plan.people.unresolved.length) preview.peopleNotInJira = plan.people.unresolved;
       if (plan.sprints) preview.sprints = { create: plan.sprints.create.map(function (sp) { return sp.name; }), place: plan.sprints.assign.length, toBacklog: plan.sprints.backlog.length };
-      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.done && !c.retype) { preview.nothingToSync = true; return preview; }
+      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.catchUp && !c.done && !c.retype) { preview.nothingToSync = true; return preview; }
       return JR.apply(plan, client).then(function (result) {
         A.ai.commit('jira sync', function (s) {
           JR.applyToState(s, plan, result, info);
@@ -825,6 +825,7 @@
           s.meta.jira.lastSync = new Date().toISOString();
           s.meta.jira.lastErrors = result.errors.length;
           if (JR.lastCountsOf) s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
+          if (JR.noteHeldRetypes) JR.noteHeldRetypes(s, plan, cfg);
           JR.recordSynced(s, cfg);
         });
         var keys = {};

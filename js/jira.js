@@ -320,6 +320,14 @@
     e.from = r.type; e.to = t.name; e.toId = t.id; e.toSubtask = !!t.subtask; e.fromSubtask = !!r.subtask;
     return e;
   }
+  // the record still names the type Headway sent before, but Jira already
+  // has the type the mapping asks for now (changed by hand there): nothing to
+  // send, only the record to bring up to date
+  function typeCaughtUp(info, state, obj, kind, r, recType) {
+    if (!r || !r.type || !recType) return false;
+    var t = info.types && info.types.byKey && info.types.byKey[RM.typeOf(state, obj, kind).key];
+    return !!(t && t.name && lc(t.name) === lc(r.type) && lc(recType) !== lc(t.name));
+  }
   function isSubtask(info, state, st) {
     var key = RM.typeOf(state, st, 'story').key;
     var r = info && info.types && info.types.byKey && info.types.byKey[key];
@@ -488,7 +496,7 @@
     var remote = bare ? info : (info.remote || {});
     if (bare) info = { remote: remote };
     var meta = state.meta;
-    var plan = { epics: [], features: [], stories: [], updates: [], links: [], storyLinks: [], pulls: [], transitions: [], missing: [], milestones: [], retypes: [],
+    var plan = { epics: [], features: [], stories: [], updates: [], links: [], storyLinks: [], pulls: [], transitions: [], missing: [], milestones: [], retypes: [], catchUps: [],
       sprints: null, notes: (info.notes || []).slice() };
     // stories nest under their feature only as sub-tasks; any other type
     // sits beside the feature (same level) and is tied to it with a link
@@ -560,12 +568,22 @@
     // scheduled in Headway) an issue Headway itself placed in a sprint goes
     // back to the backlog; one with no such record is left where Jira has it.
     // Sub-tasks (nest) follow their parent and are never moved.
+    // Only while Jira still has it there (the recorded sprint among the
+    // issue's open sprints) and it is not done; moved by hand, done or
+    // already in the backlog: no move, the record catches up ('record').
+    // Where Jira has it is unknown (no Sprint field): left alone.
     function placeInSprint(ref, day, prev, key, nest) {
       if (!sprintsOn) return false;
       if (day == null) {
         if (nest || !key || !prev || prev.sprint == null) return false;
-        plan.sprints.backlog.push({ ref: ref, key: key });
-        return true;
+        var r = remote[key];
+        if (!r || !r.sprintKnown) return false;
+        var open = (r.sprints || []).filter(function (x) { return lc(x.state) !== 'closed'; });
+        if (!r.done && matchSprint(open, JR.sprintSpan(meta, prev.sprint))) {
+          plan.sprints.backlog.push({ ref: ref, key: key });
+          return true;
+        }
+        return 'record';
       }
       var num = JR.sprintOfDay(meta, day);
       if (prev && prev.sprint === num) return false;
@@ -598,9 +616,11 @@
         var rt = retypeOf(info, state, it, 'feature', remote[it.jiraKey], { kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature, parentKey: null },
           prev && prev.type);
         if (rt) plan.retypes.push(rt);
+        var cu = typeCaughtUp(info, state, it, 'feature', remote[it.jiraKey], prev && prev.type);
+        if (cu || moves === 'record') plan.catchUps.push(it.jiraKey);
         // an epic created in this run becomes its parent during apply
         if (cfg.pushEpics && it.epic && !epicKey[it.epic]) entry.changed = true;
-        if (entry.changed || rt || moves) plan.updates.push(entry);
+        if (entry.changed || rt || moves || cu) plan.updates.push(entry);
         // done is sticky in both directions: Jira's Done comes back to
         // Headway; Headway's Done moves the Jira issue to a done status
         var r = remote[it.jiraKey];
@@ -632,7 +652,9 @@
             var srt = retypeOf(info, state, st, 'story', remote[st.jiraKey],
               { kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, parentKey: it.jiraKey || null }, sprev && sprev.type);
             if (srt) plan.retypes.push(srt);
-            if (se.changed || srt || smoves) plan.updates.push(se);
+            var scu = typeCaughtUp(info, state, st, 'story', remote[st.jiraKey], sprev && sprev.type);
+            if (scu || smoves === 'record') plan.catchUps.push(st.jiraKey);
+            if (se.changed || srt || smoves || scu) plan.updates.push(se);
             var sr = remote[st.jiraKey];
             if (sr && sr.done && !st.done) plan.pulls.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, done: true, status: sr.status });
             if (sr && !sr.done && st.done) plan.transitions.push({ kind: 'story', id: st.id, key: st.jiraKey, title: st.title });
@@ -707,7 +729,8 @@
       done: plan.transitions.length, retype: plan.retypes.length,
       sprintsCreate: plan.sprints ? plan.sprints.create.length : 0,
       sprintAssign: plan.sprints ? plan.sprints.assign.length : 0,
-      sprintBacklog: plan.sprints ? plan.sprints.backlog.length : 0
+      sprintBacklog: plan.sprints ? plan.sprints.backlog.length : 0,
+      catchUp: plan.catchUps.filter(function (k, i, a) { return a.indexOf(k) === i; }).length
     };
     return plan;
   };
@@ -724,35 +747,31 @@
     plan.updates.forEach(function (u) {
       if (keys[u.key] && u.record) u.record.type = (u.prev && u.prev.type) || null;
     });
+    plan.heldRetypes = held.map(function (r) { return r.key; });
     plan.retypes = [];
     if (plan.counts) plan.counts.retype = 0;
     return held.length;
   };
-  // the Jira type name a Headway type key goes to: the project's resolved
-  // name recorded at the last sync (meta.jira.typeNames[key] = { want, name })
-  // while the mapping still asks for the same type, else the mapping itself
-  JR.resolvedTypeName = function (state, key) {
-    var want = RM.jiraTypeName(state, key);
-    var tn = state.meta && state.meta.jira && state.meta.jira.typeNames && state.meta.jira.typeNames[key];
-    return tn && lc(tn.want) === lc(want) && tn.name ? tn.name : want;
+  // Issue type changes waiting for a manual sync: exactly the retypes the
+  // last run's plan held back, kept in the document (meta.jira.retypesHeld:
+  // [KEY]) so every machine sees them, after a restart too. Every run
+  // rewrites its own scope's part: an automatic one with what it held, a
+  // manual one with nothing.
+  JR.noteHeldRetypes = function (s, plan, cfg) {
+    s.meta.jira = s.meta.jira || {};
+    var scope = JR.keysOf(s, cfg), held = (plan && plan.heldRetypes) || [];
+    var next = ((s.meta.jira.retypesHeld) || []).filter(function (k) { return scope.indexOf(k) === -1; })
+      .concat(held).filter(function (k, i, a) { return a.indexOf(k) === i; }).sort();
+    var was = JSON.stringify(s.meta.jira.retypesHeld || []);
+    if (next.length) s.meta.jira.retypesHeld = next; else delete s.meta.jira.retypesHeld;
+    return JSON.stringify(next) !== was;
   };
-  // how many linked, in-scope features and stories Jira still has under the
-  // type Headway last sent while the mapping now asks for another: issue
-  // type changes waiting for a manual sync (auto-sync never applies them).
-  // Read from the document alone, so every machine sees it, after a restart too.
+  // how many of them are linked and in scope now
   JR.typesWaiting = function (state, cfg) {
-    var sent = (state.meta && state.meta.jira && state.meta.jira.sent) || {}, n = 0;
-    function check(key, owner, obj, kind) {
-      var r = key ? sent[key] : null;
-      if (!r || r.owner !== owner || !r.type) return;
-      if (lc(r.type) !== lc(JR.resolvedTypeName(state, RM.typeOf(state, obj, kind).key))) n += 1;
-    }
-    (state.items || []).forEach(function (it) {
-      if (it.milestone || !JR.inScope(state, cfg, it)) return;
-      check(it.jiraKey, 'feature:' + it.id, it, 'feature');
-      if (cfg.pushStories) (it.stories || []).forEach(function (st) { check(st.jiraKey, 'story:' + st.id, st, 'story'); });
-    });
-    return n;
+    var held = (state.meta && state.meta.jira && state.meta.jira.retypesHeld) || [];
+    if (!held.length) return 0;
+    var scope = JR.keysOf(state, cfg);
+    return held.filter(function (k) { return scope.indexOf(k) !== -1; }).length;
   };
   // the keys a plan wants to look at in Jira (milestones and items outside
   // the chosen workstreams excluded)
@@ -839,19 +858,27 @@
   // { KEY: { summary, done, status, cat, type, typeId, subtask } | null (not
   // found) } — one GET per key,
   // a few in flight; a bad key must not sink the whole sync
-  JR.fetchRemote = function (client, keys, onProgress) {
+  // sprintField (optional): the site's Sprint custom field id; each record
+  // then carries sprints [{ id, name, state, startDate, endDate }] and sprintKnown
+  JR.fetchRemote = function (client, keys, onProgress, sprintField) {
     var out = {}, i = 0, done = 0;
     var uniq = keys.filter(function (k, idx) { return keys.indexOf(k) === idx; });
     function next() {
       if (i >= uniq.length) return Promise.resolve();
       var key = uniq[i++];
-      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype').then(function (iss) {
+      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype' + (sprintField ? ',' + sprintField : '')).then(function (iss) {
         var st = iss && iss.fields && iss.fields.status;
         var ty = iss && iss.fields && iss.fields.issuetype;
         out[key] = { summary: iss && iss.fields ? iss.fields.summary : '',
           done: !!(st && st.statusCategory && st.statusCategory.key === 'done'), status: st ? st.name : '',
           cat: st && st.statusCategory ? st.statusCategory.key || '' : '',
           type: ty ? ty.name || '' : '', typeId: ty ? ty.id || null : null, subtask: !!(ty && ty.subtask) };
+        if (sprintField) {
+          var sv = iss && iss.fields ? iss.fields[sprintField] : null;
+          out[key].sprintKnown = true;
+          out[key].sprints = (Array.isArray(sv) ? sv : sv ? [sv] : []).filter(function (x) { return x && typeof x === 'object'; })
+            .map(function (x) { return { id: x.id, name: x.name || '', state: x.state || '', startDate: x.startDate || '', endDate: x.endDate || '' }; });
+        }
       }, function (err) {
         if (err && err.status === 404) out[key] = null; else throw err;
       }).then(function () {
@@ -963,6 +990,13 @@
     return out;
   };
   // Jira's Start date field: the configured id, else the field named so
+  // the Jira Software Sprint field (custom type gh-sprint), else one named Sprint
+  JR.findSprintField = function (fields) {
+    var list = Array.isArray(fields) ? fields : [];
+    var f = list.filter(function (x) { return x && x.schema && x.schema.custom === 'com.pyxis.greenhopper.jira:gh-sprint'; })[0] ||
+      list.filter(function (x) { return x && lc(x.name) === 'sprint' && x.schema && x.schema.type === 'array'; })[0];
+    return f ? f.id : null;
+  };
   JR.findStartField = function (fields, configured) {
     var list = Array.isArray(fields) ? fields : [];
     if (configured) {
@@ -1013,6 +1047,7 @@
         progress('Finding the Start date field…');
         return client.get('/rest/api/3/field').then(function (fields) {
           var sf = JR.findStartField(fields, cfg.startField);
+          info.sprintField = JR.findSprintField(fields);
           if (sf) { info.startField = sf.id; info.startFieldName = sf.name; }
           else info.notes.push('No “Start date” field in this Jira site — only due dates will be set. Enter the field id in Setup → Jira Integration if it goes by another name.');
         }, function (err) { info.notes.push('Could not list fields: ' + errText(err)); });
@@ -1055,7 +1090,7 @@
         }, function (err) { info.notes.push('Could not read boards: ' + errText(err)); });
       })
       .then(function () {
-        return JR.fetchRemote(client, JR.keysOf(state, cfg), progress).then(function (remote) { info.remote = remote; });
+        return JR.fetchRemote(client, JR.keysOf(state, cfg), progress, info.board ? info.sprintField : null).then(function (remote) { info.remote = remote; });
       })
       .then(function () { return info; });
   };
@@ -1424,8 +1459,17 @@
             return chunks(keys, 50).reduce(function (q, batch) {
               return q.then(function () {
                 return client.post('/rest/agile/1.0/backlog/issue', { issues: batch })
-                  .then(function () { result.backlogged += batch.length; batch.forEach(function (k) { placed[k] = true; }); },
-                    function (err) { result.errors.push('Backlog: ' + errText(err)); });
+                  .then(function () { result.backlogged += batch.length; batch.forEach(function (k) { placed[k] = true; }); }, function (err) {
+                    if (batch.length === 1) { result.errors.push('Backlog ' + batch[0] + ': ' + errText(err)); return; }
+                    // one bad key fails the whole batch: try each once
+                    return batch.reduce(function (q2, k) {
+                      return q2.then(function () {
+                        return client.post('/rest/agile/1.0/backlog/issue', { issues: [k] })
+                          .then(function () { result.backlogged += 1; placed[k] = true; },
+                            function (e2) { result.errors.push('Backlog ' + k + ': ' + errText(e2)); });
+                      });
+                    }, Promise.resolve());
+                  });
               });
             }, Promise.resolve());
           });
@@ -1475,17 +1519,6 @@
 
   // write the sync result + pulls into a Headway state (used inside commit)
   JR.applyToState = function (s, plan, result, info) {
-    // the project's resolved type names, so the status can tell a waiting
-    // type change from a mapping the project resolves to another name
-    if (info && info.types && info.types.known && info.types.byKey) {
-      s.meta.jira = s.meta.jira || {};
-      var tn = {};
-      Object.keys(info.types.byKey).sort().forEach(function (k) {
-        var r = info.types.byKey[k];
-        if (r && r.name) tn[k] = { want: RM.jiraTypeName(s, k), name: r.name };
-      });
-      s.meta.jira.typeNames = tn;
-    }
     Object.keys(result.epicKeys).forEach(function (e) { s.epicJira[e] = result.epicKeys[e]; });
     s.items.forEach(function (it) {
       if (result.itemKeys[it.id]) it.jiraKey = result.itemKeys[it.id];
@@ -1766,6 +1799,7 @@
         s.meta.jira.lastSync = new Date().toISOString();
         s.meta.jira.lastErrors = result.errors.length;
         s.meta.jira.lastCounts = JR.lastCountsOf(plan, result);
+        JR.noteHeldRetypes(s, plan, cfg);
         recordSynced(s, cfg);
       });
       if (!opts.quiet || result.errors.length) {
@@ -1838,11 +1872,15 @@
       // type changes wait for a manual sync, and alone are nothing to do here
       JR.deferRetypes(plan);
       var c = plan.counts;
-      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.done) {
+      if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.catchUp && !c.done) {
         // nothing Jira needs — remember this shape so the tick stays quiet
         JR.job = null;
-        if (cfg.workstreams) JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams), state);
-        else A.ai.commit('jira sync', function (s) { recordSynced(s, cfg); });
+        // the held retypes (or none) are recorded either way
+        var heldChanged = JR.noteHeldRetypes(RM.clone(state), plan, cfg);
+        if (cfg.workstreams) {
+          JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams), state);
+          if (heldChanged) A.ai.commit('jira sync', function (s) { JR.noteHeldRetypes(s, plan, cfg); });
+        } else A.ai.commit('jira sync', function (s) { JR.noteHeldRetypes(s, plan, cfg); recordSynced(s, cfg); });
         storeStatuses(remoteStatuses(info.remote), state.meta.title);
         JR.refreshStatus();
         return true;
@@ -2186,7 +2224,7 @@
       }
       function showPlan() {
         var c = plan.counts;
-        if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.done && !c.retype) { body.innerHTML = '<div class="m-hint">Nothing to sync.</div>' + list('Notes', plan.notes); return; }
+        if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.sprintBacklog && !c.catchUp && !c.done && !c.retype) { body.innerHTML = '<div class="m-hint">Nothing to sync.</div>' + list('Notes', plan.notes); return; }
         body.innerHTML = '<ul class="jr-plan">' +
           line(plan.epics.length, esc(RM.levelLabel(state, 'epic', plan.epics.length !== 1).toLowerCase()) + ' to create in ' + esc(cfg.project)) +
           line(plan.features.length, esc(RM.levelLabel(state, 'feature', plan.features.length !== 1).toLowerCase()) + ' to create') +
@@ -2197,6 +2235,7 @@
           line(c.sprintsCreate, 'sprint' + (c.sprintsCreate === 1 ? '' : 's') + ' to create on ' + esc(plan.sprints ? plan.sprints.boardName : '')) +
           line(c.sprintAssign, 'issue' + (c.sprintAssign === 1 ? '' : 's') + ' to place in sprints') +
           line(c.sprintBacklog, 'issue' + (c.sprintBacklog === 1 ? '' : 's') + ' to move to the backlog') +
+          line(c.catchUp, 'record' + (c.catchUp === 1 ? '' : 's') + ' to bring up to date with Jira (nothing sent)') +
           line(c.done, 'issue' + (c.done === 1 ? '' : 's') + ' to mark done in Jira') +
           line(c.pull, 'Done flag' + (c.pull === 1 ? '' : 's') + ' to read back from Jira') +
           '</ul>' +
