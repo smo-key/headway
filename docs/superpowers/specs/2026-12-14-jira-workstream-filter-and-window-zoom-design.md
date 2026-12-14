@@ -194,3 +194,43 @@ Headway since the last sync, and reads back nothing except Done (as today).
 - Done keeps its current two-way behaviour. Auto-sync triggering (the fingerprint)
   is unchanged.
 - **Out of scope:** reading other fields back from Jira into Headway.
+
+## 6. Addendum (2026-12-14): Jira status read-only in Headway, Jira columns
+
+**Why.** Jira is the source of truth once synced. The user wants to see each
+linked issue's Jira status in Headway (read-only), and the Jira key as a column
+on Planning.
+
+**What the user asked for**
+- A status pill next to the Jira key (detail panel, for features and stories).
+- A "Jira status" column in Scoping.
+- Optional (hidden by default) "Jira status" and "Jira key" columns in Planning.
+
+**Controller rulings**
+- **Storage:** `meta.jira.status[KEY] = { n: <status name>, c: 'new'|'indeterminate'|'done' }`
+  (Jira's statusCategory key), plus `meta.jira.statusAt` (ISO time). It is in the
+  document, so teammates without a Jira login see it. It is written only when
+  something changed, and **never** as an undo step. The sync fingerprint ignores it.
+- **Refresh:** every sync (discovery already reads status), plus a status-only
+  refresh on the auto-sync tick (every 5 min while auto-sync is on and Jira is
+  set up), even when there is nothing to push. It uses `POST /rest/api/3/search/jql`
+  with `key in (...)` batches of 100, `fields: ['status']`. It covers **all**
+  linked issues in the document, not just the workstream filter (reading is harmless).
+  A failed refresh is silent apart from a console line, and the old values stay.
+- **Pill:** shows the status name, colored by category: To Do = neutral gray,
+  In Progress = blue, Done = green, using existing design tokens. Tooltip:
+  "Jira status (read-only) · updated <ago>". No pill when the item has no key or
+  no known status. Never editable.
+- **Scoping "Jira status" column:** a fixed column key `jiraStatus`. It is shown
+  by default when the document has a Jira project set, and otherwise available
+  but hidden.
+- **Planning:** new optional columns `jkey` ("Key", Jira key text) and `jstat`
+  ("Jira", the pill), both in `PL_DEFAULT_HIDDEN`.
+- **Not included:** editing the status from Headway, and status history.
+
+## 7. Addendum (2026-12-14): no presence chips on Planning rows
+
+The user asked to remove the "<name> is here" presence avatars from Planning
+rows, because they push the columns over. Remove the row chips (the
+`presenceSlot` on Planning rows and the CSS only they use). The presence
+heartbeat and its other uses stay.

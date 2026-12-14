@@ -221,3 +221,41 @@
 - [ ] **Step 3: Implement.** Hash each field as `JR.hash(JSON.stringify(value))`. Compare against `cfg`'s document state through `state.meta.jira.sent`. Skip the update entry when `fields` is empty, `labelOps` is empty and no retype is due. The preview's "linked issue(s) to update" count follows automatically. Update existing tests that assumed every linked issue is always updated, and list them in your report.
 - [ ] **Step 4:** Run `make test`. Expected: all pass.
 - [ ] **Step 5:** Commit `js/jira.js js/ai.js tests/jira.test.js` with the message `feat(jira): send only fields changed in Headway since the last sync`.
+
+### Task 8: Jira status read-only + Jira columns (spec §6)
+
+**Files:**
+- Modify: `js/jira.js`: store statuses from `info.remote` in `JR.applyToState`; `JR.refreshStatuses(client, state) -> Promise<{ [KEY]: {n, c} }>`; `JR.statusPillHtml(statusObj, atIso) -> string`; call the refresh on the auto-sync tick
+- Modify: `js/app.js`: a non-undo commit path for HeadwayApp (e.g. `HeadwayApp.ai.commitQuiet(label, mutate)`: saved, but no undo entry), detail panel pill next to the Jira key (feature and story), `PL_COL_DEFS`/`PL_KEYS`/`PL_DEFAULT_HIDDEN` gain `jkey` and `jstat`, Scoping fixed column `jiraStatus`
+- Modify: `js/core.js`: `RM.SCOPE_FIXED_KEYS` / default order gain `jiraStatus` (hidden unless `meta.jira.project`)
+- Modify: `css/app.css`: `.jira-pill` and its category variants (existing tokens only)
+- Test: `tests/jira.test.js`, `tests/smoke.test.js`
+
+**Interfaces:**
+- Consumes: `info.remote[KEY].status` / `.done` from discovery (extend `fetchRemote` to also keep `cat: statusCategory.key`).
+- Produces: `meta.jira.status`, `meta.jira.statusAt`, `JR.refreshStatuses`, `JR.statusPillHtml`, `HeadwayApp.ai.commitQuiet`.
+
+- [ ] **Step 1: Write failing tests.**
+  - **jira.test.js:**
+    - `refreshStatuses` batches 250 keys into 3 POSTs to `/rest/api/3/search/jql` with `fields:['status']` and returns `{KEY:{n,c}}`.
+    - `applyToState` writes `meta.jira.status` from the remote.
+    - `fingerprint` is unchanged when statuses change.
+    - `statusPillHtml({n:'In Review',c:'indeterminate'})` contains `In Review` and the in-progress class; `null` gives `''`; names are escaped.
+  - **smoke.test.js:**
+    - With `meta.jira.status` set for an item's key, the detail panel shows the pill next to the key.
+    - Planning column menu offers "Key" and "Jira", both hidden by default; showing them renders the key text and the pill.
+    - Scoping shows a Jira status column when `meta.jira.project` is set.
+    - `commitQuiet` doesn't add an undo step (⌘Z after it doesn't revert the status).
+- [ ] **Step 2:** Run the focused tests. Expected: they fail.
+- [ ] **Step 3: Implement** per spec §6. Write a status change only when `JSON.stringify` of the map changed.
+- [ ] **Step 4:** Run `make test`. Expected: all pass.
+- [ ] **Step 5:** Commit with the message `feat(jira): show Jira status read-only; Jira key/status columns`.
+
+### Task 9: Remove presence chips from Planning rows (spec §7)
+
+**Files:** `js/app.js` (the `presenceSlot(it.id)` in the Planning row render, ~5631; `renderPresence`'s row patching if nothing else uses it), `css/app.css` (`.r-presence` rules if unused), `tests/smoke.test.js` (update any presence-chip assertion).
+
+- [ ] **Step 1:** Write a failing smoke test: with a peer editing an item, the Planning row has no `.r-presence` / `.avatar.presence`.
+- [ ] **Step 2:** Remove the chips and any dead code and CSS only they used. Keep the heartbeat (`sendPresence`/`presenceTouch`) and the flush nudge.
+- [ ] **Step 3:** Run `make test`. Expected: all pass.
+- [ ] **Step 4:** Commit with the message `fix(planning): drop presence chips from rows (they shifted columns)`.
