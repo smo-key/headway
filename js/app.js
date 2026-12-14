@@ -9580,7 +9580,7 @@
     else if (drag.kind === 'ghost') ghostDragMove(e);
     else if (drag.kind === 'row') rowDragMove(e);
     else if (drag.kind === 'marquee') marqueeMove(e);
-    else if (drag.kind === 'strow') strowMove(e);
+    else if (drag.kind === 'strow') storyDropMove(e, false);
     else if (drag.kind === 'phspan') phSpanDragMove(e, dx);
     else if (drag.kind === 'port') portDragMove(e);
     else if (drag.kind === 'scol') scolDragMove(e);
@@ -9610,11 +9610,13 @@
         var r = board.getBoundingClientRect();
         var e = drag.lastE;
         var Z = 56, moved = false;
-        if (drag.kind === 'row' || drag.kind === 'port') {
+        // vertical drags scroll up/down; the rest scroll sideways
+        var vDrag = drag.kind === 'row' || drag.kind === 'strow' || (drag.kind === 'stbar' && drag.axis === 'y');
+        if (vDrag || drag.kind === 'port') {
           if (e.clientY < r.top + Z + 40) { board.scrollTop -= Math.ceil((r.top + Z + 40 - e.clientY) / 4); moved = true; }
           else if (e.clientY > r.bottom - Z) { board.scrollTop += Math.ceil((e.clientY - (r.bottom - Z)) / 4); moved = true; }
         }
-        if (drag.kind !== 'row') {
+        if (!vDrag) {
           var laneLeft = r.left + leftW();
           if (e.clientX < laneLeft + Z && e.clientX > r.left) { board.scrollLeft -= Math.ceil((laneLeft + Z - e.clientX) / 4); moved = true; }
           else if (e.clientX > r.right - Z) {
@@ -9651,7 +9653,7 @@
     else if (d.kind === 'stbar') stBarDragEnd(d);
     else if (d.kind === 'ghost') ghostDragEnd(d, e);
     else if (d.kind === 'row') rowDragEnd(d, e);
-    else if (d.kind === 'strow') strowEnd(d);
+    else if (d.kind === 'strow') storyDropEnd(d);
     else if (d.kind === 'marquee') marqueeEnd(d);
     else if (d.kind === 'phspan') phSpanDragEnd(d);
     else if (d.kind === 'port') portDragEnd(d);
@@ -9677,6 +9679,7 @@
     if (d.vIndicator) d.vIndicator.remove();
     if (d.preview) d.preview.remove();
     if (d.kind === 'port') { $('#tempLink').setAttribute('hidden', ''); }
+    if (d.kind === 'strow' || d.kind === 'stbar') clearStoryDrop(d);
     dragConsumedClick = !!d.moved;
   });
 
@@ -9804,20 +9807,32 @@
     if (rippleMoved) toast('Moved ' + rippleMoved + ' chained item(s) along');
   }
 
-  // story bars: move / edge-resize, no ports, no ripple, no auto-order
+  // story bars: move / edge-resize, no ports, no ripple, no auto-order.
+  // A body drag locks to one axis once past STBAR_AXIS_PX: mostly sideways
+  // moves it in time, mostly vertical moves it between stories / features
+  // (dates kept). Edge handles are time-only.
+  var STBAR_AXIS_PX = 5;
   function startStoryBarDrag(e, itemId, stId, mode, el) {
     var st = storyById(RM.itemById(state, itemId) || {}, stId);
     if (!st || st.startDay == null) return;
     drag = {
       kind: 'stbar', mode: mode, itemId: itemId, stId: stId,
       x0: e.clientX, y0: e.clientY, start0: st.startDay, dur0: st.durDays,
-      el: el, moved: false
+      el: el, moved: false, axis: mode === 'move' ? null : 'x', indicator: null
     };
+    // capture only re-targets events; the drop target is found by row
+    // geometry, never by hit-testing, so it still works in the vertical mode
     el.setPointerCapture && el.setPointerCapture(e.pointerId);
     e.preventDefault();
   }
 
   function stBarDragMove(e, dx) {
+    if (!drag.axis) {
+      var dy = e.clientY - drag.y0;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < STBAR_AXIS_PX) return;
+      drag.axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
+    }
+    if (drag.axis === 'y') { drag.el.classList.add('dragging'); storyDropMove(e, true); return; }
     var dd = daysFromDx(dx);
     var su = e.altKey ? 1 : snapUnit('story');
     var sn = e.altKey ? function (d) { return d; } : function (d) { return snapTo(d, 'story'); };
@@ -9845,6 +9860,7 @@
   }
 
   function stBarDragEnd(d) {
+    if (d.axis === 'y') { storyDropEnd(d); return; }
     if (d.ns == null) return;
     commit(d.mode === 'move' ? 'move story' : 'resize story', function (s) {
       var st = storyById(RM.itemById(s, d.itemId) || {}, d.stId);
@@ -9934,49 +9950,80 @@
     commit('reorder', function (s) { applyDrop(s, d.itemId, r); });
   }
 
-  // story rows drag among story rows: reorder inside a feature, or drop into
-  // another feature (before one of its stories, or on its "add story" row)
-  function strowMove(e) {
+  // stories drag among story rows — by the left-pane row (strow) or by a
+  // story bar dragged vertically (stbar, axis 'y'): reorder inside a feature,
+  // drop between the stories of another open feature, or onto a collapsed
+  // (or story-less) feature's row, which appends the story as its last one
+  function storyDropTarget(clientY) {
+    var els = $$('#rows .row.story, #rows .row.item:not(.ms)').filter(function (el) {
+      return el.classList.contains('story') ||
+        !rowsEl.querySelector('.row.story[data-id="' + el.dataset.id + '"]');
+    });
+    // a story row's lower half means "after it": before the next story of
+    // the same feature, or at that feature's end
+    function after(i) {
+      var el = els[i], nx = els[i + 1];
+      var same = nx && nx.classList.contains('story') && nx.dataset.id === el.dataset.id;
+      return { toItemId: el.dataset.id, beforeStId: same ? (nx.dataset.story || null) : null,
+        y: el.getBoundingClientRect().bottom };
+    }
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i], r = el.getBoundingClientRect();
+      if (clientY >= r.bottom) continue;
+      if (el.classList.contains('item')) return { toItemId: el.dataset.id, beforeStId: null, y: r.top, into: el };
+      if (clientY < r.top + r.height / 2) return { toItemId: el.dataset.id, beforeStId: el.dataset.story || null, y: r.top };
+      return after(i);
+    }
+    if (!els.length) return null;
+    var last = els[els.length - 1];
+    if (last.classList.contains('item')) return { toItemId: last.dataset.id, beforeStId: null, y: last.getBoundingClientRect().top, into: last };
+    return after(els.length - 1);
+  }
+  // follow the pointer with the drop indicator (a line between story rows,
+  // or the collapsed feature row lit up); wide spans the visible lane too
+  function storyDropMove(e, wide) {
     if (!drag.indicator) {
       drag.indicator = document.createElement('div');
       drag.indicator.className = 'drop-indicator';
+      if (wide) drag.indicator.style.width = board.clientWidth + 'px';
       grid.appendChild(drag.indicator);
       var srcEl = rowsEl.querySelector('.row.story[data-story="' + drag.stId + '"]');
       if (srcEl) srcEl.classList.add('drag-row-ghost');
     }
-    var els = $$('#rows .row.story');
-    var target = null;
-    for (var i = 0; i < els.length; i++) {
-      var r = els[i].getBoundingClientRect();
-      if (e.clientY < r.top + r.height / 2) { target = { beforeEl: els[i], y: r.top }; break; }
-    }
-    if (!target && els.length) {
-      var lr = els[els.length - 1].getBoundingClientRect();
-      target = { beforeEl: els[els.length - 1], y: lr.top };
-    }
+    var target = storyDropTarget(e.clientY);
     drag.target = target;
-    if (target) {
+    $$('#rows .row.drop-into').forEach(function (el) { if (!target || el !== target.into) el.classList.remove('drop-into'); });
+    if (target && target.into) {
+      target.into.classList.add('drop-into');
+      drag.indicator.style.display = 'none';
+    } else if (target) {
       var g = grid.getBoundingClientRect();
       drag.indicator.style.top = (target.y - g.top) + 'px';
-      drag.indicator.style.left = board.scrollLeft + 'px';
+      drag.indicator.style.left = board.scrollLeft + 'px'; // stay under the frozen column
       drag.indicator.style.display = '';
     } else {
       drag.indicator.style.display = 'none';
     }
   }
-  function strowEnd(d) {
+  function clearStoryDrop(d) {
+    if (d.indicator) d.indicator.remove();
     var srcEl = rowsEl.querySelector('.row.story[data-story="' + d.stId + '"]');
     if (srcEl) srcEl.classList.remove('drag-row-ghost');
-    var t = d.target;
-    if (!t || !t.beforeEl) { render(); return; }
-    var toItemId = t.beforeEl.dataset.id;
-    var beforeStId = t.beforeEl.classList.contains('story-add') ? null : t.beforeEl.dataset.story;
-    if (beforeStId === d.stId) { render(); return; }
+    $$('#rows .row.drop-into').forEach(function (el) { el.classList.remove('drop-into'); });
+  }
+  // one "move story" undo step; the story keeps its dates and follows its
+  // new feature's workstream and epic. Dropping it where it already is is a no-op.
+  function commitStoryMove(fromItemId, stId, toItemId, beforeStId) {
+    var cur = RM.itemById(state, fromItemId);
+    var curIds = ((cur && cur.stories) || []).map(function (x) { return x.id; });
+    var ci = curIds.indexOf(stId);
+    if (ci === -1 || (toItemId === fromItemId &&
+        (beforeStId === stId || beforeStId === (curIds[ci + 1] || null)))) { render(); return; }
     commit('move story', function (s) {
-      var from = RM.itemById(s, d.itemId);
-      var st = from && (from.stories || []).filter(function (x) { return x.id === d.stId; })[0];
+      var from = RM.itemById(s, fromItemId);
+      var st = from && (from.stories || []).filter(function (x) { return x.id === stId; })[0];
       if (!st) return;
-      from.stories = from.stories.filter(function (x) { return x.id !== d.stId; });
+      from.stories = from.stories.filter(function (x) { return x.id !== stId; });
       var to = RM.itemById(s, toItemId);
       if (!to || to.milestone) { st.order = RM.orderAfterAll(from.stories); from.stories.push(st); return; }
       var at = to.stories.length;
@@ -9987,8 +10034,23 @@
       st.order = orderAt(to.stories, at); // the key follows the row
       to.stories.splice(at, 0, st);
       // the selection follows the moved story to its new feature
-      if (selStory === d.stId) selectedId = toItemId;
+      if (selStory === stId) selectedId = toItemId;
     });
+  }
+  function storyDropEnd(d) {
+    clearStoryDrop(d);
+    if (!d.target) { render(); return; }
+    commitStoryMove(d.itemId, d.stId, d.target.toItemId, d.target.beforeStId);
+  }
+  // Escape ends a story drag (row or bar) with nothing applied
+  function cancelStoryDrag() {
+    var d = drag; drag = null;
+    document.body.classList.remove('dragging-x');
+    dragTip.hidden = true;
+    clearStoryDrop(d);
+    dragConsumedClick = !!d.moved;
+    render(); // a time drag put the bar somewhere: put it back
+    drainDeferred(); // peer envelopes held for the drag land now
   }
 
   // Where does the insertion point sit? Determine governing phase + before-item.
@@ -14585,6 +14647,11 @@
     if (drag && drag.kind === 'port' && (e.key === 'Escape' || e.key === 'Delete' || e.key === 'Backspace')) {
       e.preventDefault();
       cancelPortDrag();
+      return;
+    }
+    if (drag && (drag.kind === 'stbar' || drag.kind === 'strow') && e.key === 'Escape') {
+      e.preventDefault();
+      cancelStoryDrag();
       return;
     }
     if (e.key === 'Escape') {

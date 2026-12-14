@@ -1083,6 +1083,10 @@ body:not([data-view="scoping"]) .row.story:not(.selected):not(.flagged):hover .r
   z-index: 30; pointer-events: none;
 }
 .row.drag-row-ghost { opacity: .45; }
+/* a story dropped on a collapsed feature's row joins it as its last story */
+.row.item.drop-into > .row-left,
+.row.item.drop-into > .row-lane { box-shadow: inset 0 2px 0 var(--blue), inset 0 -2px 0 var(--blue); }
+.row.item.drop-into > .row-left { background-color: var(--blue-soft); }
 
 /* ------------------------------------------------------------- panel */
 #panel {

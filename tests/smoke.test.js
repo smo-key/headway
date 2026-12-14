@@ -7111,6 +7111,138 @@ tagFilterChecks().then(manualOrderRoundTrip).catch((e) => {
   ok(plRow.querySelector('.r-jkey') && plRow.querySelector('.r-jkey').textContent === 'HW-501', 'the Key column shows the Jira key');
   const plPill = plRow.querySelector('.r-jstat .jira-pill');
   ok(!!plPill && plPill.textContent === 'In Review', 'the Jira column shows the status pill');
+
+  // ------------------------------------------------------------ story bars drag between features (spec §8)
+  {
+    click(doc.querySelector('#viewTabs [data-view="planning"]'));
+    const seedId = doc.querySelector('#rows .row.item:not(.ms)').dataset.id;
+    const [aId, bId, cId] = ['dg_fa', 'dg_fb', 'dg_fc'];
+    const day0 = 5;
+    window.HeadwayApp.ai.commit('drag probe stories', (s) => {
+      let n = window.RM.nextNum(s);
+      const seed = window.RM.itemById(s, seedId);
+      [aId, bId, cId].forEach((id) => {
+        const f = window.RM.clone(seed);
+        f.id = id; f.num = n++; f.feature = 'Drag ' + id; f.deps = []; f.locked = false; delete f.order;
+        f.startDay = day0; f.durDays = 10;
+        s.items.push(f);
+      });
+      const mk = (id, t) => ({ id, title: t, done: false, num: n++, startDay: day0, durDays: 5 });
+      window.RM.itemById(s, aId).stories = [mk('dg_s', 'drag me'), mk('dg_a2', 'stays in A')];
+      window.RM.itemById(s, bId).stories = [mk('dg_b1', 'B one'), mk('dg_b2', 'B two')];
+      window.RM.itemById(s, cId).stories = [mk('dg_c1', 'C one')];
+    });
+    // Feature detail with A and B open and C collapsed
+    window.eval("document.querySelector('[data-menu=\"view\"]').click()");
+    click(Array.from(doc.querySelectorAll('#popover .menu-list button')).find(b => /Collapse all features/.test(b.textContent)));
+    click(doc.querySelector('#rows .row.item[data-id="' + aId + '"] [data-act="stories"]'));
+    click(doc.querySelector('#rows .row.item[data-id="' + bId + '"] [data-act="stories"]'));
+    ok(!!doc.querySelector('#rows .row.story[data-story="dg_b1"]') && !doc.querySelector('#rows .row.story[data-story="dg_c1"]'),
+      'probe layout: B is open, C is collapsed');
+    // jsdom has no layout: give every row a 20px slot in page order
+    const layout = () => {
+      Array.from(doc.querySelectorAll('#rows .row')).forEach((r, i) => {
+        const rect = { top: i * 20, bottom: i * 20 + 20, height: 20, left: 0, right: 2000, width: 2000 };
+        r.getBoundingClientRect = () => rect;
+      });
+    };
+    const rowTop = (sel) => Array.from(doc.querySelectorAll('#rows .row')).indexOf(doc.querySelector(sel)) * 20;
+    const storyOf = (sid) => {
+      const f = state().items.find(i => (i.stories || []).some(x => x.id === sid));
+      return { f, st: f && f.stories.find(x => x.id === sid) };
+    };
+    const ids = (fid) => state().items.find(i => i.id === fid).stories.map(x => x.id);
+    const bar = (sid) => doc.querySelector('#rows [data-stbar="' + sid + '"]');
+    const undo = () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }));
+    const dragFrom = (el, x0, y0, x1, y1, beforeUp) => {
+      el.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: x0, clientY: y0 }));
+      window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: x0 + (x1 - x0) / 2, clientY: y0 + (y1 - y0) / 2 }));
+      window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: x1, clientY: y1 }));
+      if (beforeUp) beforeUp();
+      window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: x1, clientY: y1 }));
+    };
+    const sRowSel = '#rows .row.story[data-story="dg_s"]';
+
+    // vertical: S (in A) lands between B1 and B2, keeping its dates
+    layout();
+    const b2Top = rowTop('#rows .row.story[data-story="dg_b2"]');
+    const s0 = Object.assign({}, storyOf('dg_s').st);
+    let sawIndicator = false, sawBarStill = false;
+    const left0 = bar('dg_s').style.left;
+    dragFrom(bar('dg_s'), 500, rowTop(sRowSel) + 10, 560, b2Top + 4, () => {
+      const ind = doc.querySelector('.drop-indicator');
+      sawIndicator = !!ind && ind.style.display !== 'none';
+      sawBarStill = bar('dg_s').style.left === left0 && !doc.body.classList.contains('dragging-x');
+    });
+    let got = storyOf('dg_s');
+    ok(got.f && got.f.id === bId, 'a vertical story-bar drag moves the story to the feature under the pointer');
+    ok(JSON.stringify(ids(bId)) === JSON.stringify(['dg_b1', 'dg_s', 'dg_b2']),
+      'it lands between the two stories it was dropped between (' + ids(bId) + ')');
+    ok(got.st.startDay === s0.startDay && got.st.durDays === s0.durDays, 'a vertical drag keeps the story\'s dates');
+    ok(sawIndicator, 'a vertical drag shows the drop indicator');
+    ok(sawBarStill, 'a vertical drag is not a sideways (time) drag');
+    ok(!doc.querySelector('.drop-indicator'), 'the indicator goes away on drop');
+    undo();
+    ok(JSON.stringify(ids(aId)) === JSON.stringify(['dg_s', 'dg_a2']) && ids(bId).indexOf('dg_s') === -1,
+      'one undo puts the story back in its old feature and place');
+
+    // vertical onto a collapsed feature's row: appended as its last story
+    layout();
+    dragFrom(bar('dg_s'), 500, rowTop(sRowSel) + 10, 500, rowTop('#rows .row.item[data-id="' + cId + '"]') + 10);
+    ok(JSON.stringify(ids(cId)) === JSON.stringify(['dg_c1', 'dg_s']),
+      'dropping a story bar on a collapsed feature appends it there (' + ids(cId) + ')');
+    ok(storyOf('dg_s').st.startDay === s0.startDay, 'and keeps its dates');
+    undo();
+
+    // horizontal: a move in time, same parent
+    layout();
+    let y = rowTop(sRowSel) + 10;
+    dragFrom(bar('dg_s'), 500, y, 900, y + 3);
+    got = storyOf('dg_s');
+    ok(got.f.id === aId && got.st.startDay !== s0.startDay && got.st.durDays === s0.durDays,
+      'a horizontal story-bar drag moves it in time, in the same feature');
+    undo();
+
+    // mostly diagonal, |dx| > |dy| at the threshold: a time move, even if it then wanders down
+    layout();
+    y = rowTop(sRowSel) + 10;
+    bar('dg_s').dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 500, clientY: y }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 505, clientY: y + 4 }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 900, clientY: b2Top + 4 }));
+    window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: 900, clientY: b2Top + 4 }));
+    got = storyOf('dg_s');
+    ok(got.f.id === aId && got.st.startDay !== s0.startDay, 'a drag that starts mostly sideways stays a move in time');
+    undo();
+
+    // a resize handle dragged vertically stays a resize
+    layout();
+    y = rowTop(sRowSel) + 10;
+    dragFrom(bar('dg_s').querySelector('[data-act="sh-r"]'), 500, y, 560, b2Top + 4);
+    got = storyOf('dg_s');
+    ok(got.f.id === aId && got.st.durDays !== s0.durDays && got.st.startDay === s0.startDay,
+      'a resize handle dragged vertically still resizes, no reparent');
+    undo();
+
+    // Escape during a vertical drag: nothing changes
+    layout();
+    y = rowTop(sRowSel) + 10;
+    const snapStories = () => JSON.stringify(state().items.map(i => [i.id, (i.stories || []).map(x => [x.id, x.startDay, x.durDays])]));
+    const snap0 = snapStories();
+    dragFrom(bar('dg_s'), 500, y, 500, b2Top + 4, () => {
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      ok(!doc.querySelector('.drop-indicator'), 'Escape removes the drop indicator');
+    });
+    ok(snapStories() === snap0, 'Escape during a vertical story-bar drag changes nothing');
+
+    // left-pane story row dropped on a collapsed feature: appended there
+    layout();
+    dragFrom(doc.querySelector('#rows .row.story[data-story="dg_a2"] .row-left'),
+      10, rowTop('#rows .row.story[data-story="dg_a2"]') + 10, 10, rowTop('#rows .row.item[data-id="' + cId + '"]') + 10);
+    ok(JSON.stringify(ids(cId)) === JSON.stringify(['dg_c1', 'dg_a2']),
+      'a story row dragged onto a collapsed feature is appended to it (' + ids(cId) + ')');
+    undo();
+    undo(); // the probe stories
+  }
 }).then(() => {
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
