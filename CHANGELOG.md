@@ -7,17 +7,21 @@ both come from the matching section here. Newest first.
 Format: short sections, bullets, one bold title per notable change —
 `**Feature title**: a short, impactful description and use case.`
 
-## Unreleased
+## 1.2.1 — 2026-12-14
+
+### New
+
+- **Features as Jira Epics, with stories as their children**: map Feature to Epic and Story to Story in Setup → Hierarchy, and each story gets its feature as its Parent in Jira instead of a "Relates" link and a feature-… label. Move a story to another feature in Headway and it moves under that Epic in Jira; a parent changed by hand in Jira is left alone. Turn off "Create an epic per Headway epic…" in Setup → Jira Integration so no extra epics are made.
+- **Headway fields go into their own Jira fields**: acceptance criteria, notes, enables, out of scope, external dependencies, story points and your own Scoping columns now land in the Jira field of the same name instead of the description. Setup → Jira Integration → **Field mapping** shows each match and lets you pick another field or keep one in the description. Your own columns with no match aren't sent unless you choose "Description section".
 
 ### Improved
 
-- **Features can be Epics in Jira, with their stories as children**: map the Feature type to Jira's Epic (Setup → Hierarchy) and the Story type to Story, and a sync gives each story its feature as Parent instead of a "Relates" link and a feature-… label. Moving a story to another feature in Headway re-parents it in Jira; a parent changed by hand in Jira is left alone. Turn off "Create an epic per Headway epic…" in Setup → Jira Integration so no extra epics are made.
-- **Headway fields land in their own Jira fields, not the description**: Acceptance criteria, Notes, Enables, Out of scope, External dependencies, your own Scoping columns and story points now go into the Jira field of the same name when the project has one (rich text, text, number, select, date or labels) and the issue's screen shows it — without a match, the built-in sections stay in the description as before and your own columns are not sent unless you choose “Description section”. Setup → Jira Integration → **Field mapping** shows each match and lets you pick another field or keep a field in the description. Jira stays the source of truth: on issues already in Jira, a matched field is filled only where Jira's field is still empty — a value already there (story points set in Jira, say) is left as it is, and that issue's description keeps its section.
-- **Find rows by Jira key**: type a Jira key (or part of one, like HW-12) in Filter rows or Filter cards to find the feature or story linked to it.
+- **Jira values are never overwritten by a new mapping**: on issues already in Jira, a newly matched field is filled only where it's empty in Jira. A value already there, such as story points estimated in Jira, is kept, and the sync preview tells you how many were left as they are.
+- **Find rows by Jira key**: type a Jira key, or part of one like HW-12, in Filter rows or Filter cards to find the linked feature or story.
 
 ### Fixed
 
-- **Filter rows finds stories in every feature**: searching for a story's title only matched stories under the first feature of each phase; it now matches them all.
+- **Filter rows finds stories under every feature**: searching for a story's title only matched stories under the first feature of each phase.
 
 ## 1.2.0 — 2026-12-14
 
