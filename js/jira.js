@@ -12,7 +12,8 @@
  *    create and issues to place in them, and done-flags to pull back.
  *  - apply(plan, client, onProgress) -> Promise<result>: runs the plan;
  *    never touches Headway state — the caller commits the returned keys.
- *  - adf(text): plain text -> Atlassian Document Format.
+ *  - adf(text): plain text -> Atlassian Document Format; htmlToAdf(html):
+ *    Headway rich text -> ADF blocks (paragraphs, lists, marks, links).
  *
  * Milestones never sync: they are dates on Headway's timeline, not work.
  * Every synced issue carries Start date + Due date so Jira's timeline
@@ -39,6 +40,9 @@
   // storage under this key. The document carries the shared part (site,
   // project, issue types) in meta.jira and never the token.
   JR.LOCAL_KEY = 'headway-jira-v1';
+  // Each person's workstream filter, per document (HeadwayApp.ai.docKey()):
+  // { docKey: { ws: [names] | null, synced: fingerprint of the last filtered sync | null } }
+  JR.WS_KEY = 'headway-jira-ws-v1';
 
   // ------------------------------------------------------------ helpers
   function slug(s) {
@@ -48,12 +52,16 @@
   function tagLabels(o) {
     return ((o && o.tags) || []).map(slug);
   }
+  // a titled block of rich text: a level-3 heading over its ADF, or nothing
+  function heading(title) {
+    return { type: 'heading', attrs: { level: 3 }, content: [{ type: 'text', text: title }] };
+  }
   function section(title, html) {
-    var t = RM.htmlToText(html);
-    return t ? title + ':\n' + t : '';
+    var blocks = JR.htmlToAdf(html);
+    return blocks.length ? [heading(title)].concat(blocks) : [];
   }
   function joinSections(parts) {
-    return parts.filter(Boolean).join('\n\n');
+    return [].concat.apply([], parts);
   }
   function sched(x) { return x && x.startDay != null && x.durDays != null; }
   function iso(meta, day) { return RM.fmtISO(RM.dayToDate(meta, day)); }
@@ -119,6 +127,165 @@
     });
     return { type: 'doc', version: 1, content: content };
   };
+  JR.adfDoc = function (blocks) {
+    return { type: 'doc', version: 1, content: blocks };
+  };
+
+  // ------------------------------------------------------------ rich text
+  // Headway's rich HTML (B I U S EM STRONG UL OL LI P DIV BR, no
+  // attributes) -> ADF block nodes. Pure string parsing so it runs in Node;
+  // any other tag is unwrapped, URLs become link marks (as Headway shows
+  // them) and empty blocks are dropped. Text without tags reads like adf().
+  var MARK_TAGS = { b: 'strong', strong: 'strong', i: 'em', em: 'em', u: 'underline', s: 'strike' };
+  var BLOCK_TAGS = /^(p|div|h[1-6]|blockquote|pre|tr)$/;
+  var ENTITIES = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  var URL_RE = /https?:\/\/[^\s<>"']+/g;
+  function decodeEntities(s) {
+    return s.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, function (m, e) {
+      if (e.charAt(0) !== '#') return ENTITIES.hasOwnProperty(e.toLowerCase()) ? ENTITIES[e.toLowerCase()] : m;
+      var c = /x/i.test(e.charAt(1)) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      if (c === 160) return ' ';
+      if (!c || c > 0x10FFFF) return m;
+      if (c < 0x10000) return String.fromCharCode(c);
+      c -= 0x10000;
+      return String.fromCharCode(0xD800 + (c >> 10), 0xDC00 + (c & 0x3FF));
+    });
+  }
+  // a run of text -> text nodes, URLs split out with a link mark
+  function textNodes(text, types) {
+    var out = [], last = 0, m;
+    var marks = types.map(function (t) { return { type: t }; });
+    function push(t, mk) {
+      if (t) out.push(mk.length ? { type: 'text', text: t, marks: mk } : { type: 'text', text: t });
+    }
+    URL_RE.lastIndex = 0;
+    while ((m = URL_RE.exec(text))) {
+      var u = m[0], tail = u.match(/[.,;:!?)\]}'"]+$/);
+      if (tail) u = u.slice(0, -tail[0].length);
+      push(text.slice(last, m.index), marks);
+      push(u, marks.concat([{ type: 'link', attrs: { href: u } }]));
+      last = m.index + u.length;
+    }
+    push(text.slice(last), marks);
+    return out;
+  }
+  // inline runs ({ text, marks } or { br }) -> a paragraph, or null when it
+  // holds nothing; neighbours with the same marks merge, whitespace at the
+  // edges of each line and breaks at the edges of the block are dropped
+  function paragraphOf(runs) {
+    var lines = [[]];
+    runs.forEach(function (r) {
+      if (r.br) { lines.push([]); return; }
+      var line = lines[lines.length - 1], prev = line[line.length - 1], key = r.marks.join(',');
+      if (prev && prev.key === key) prev.text += r.text;
+      else line.push({ text: r.text, marks: r.marks, key: key });
+    });
+    lines.forEach(function (line) {
+      while (line.length && !(line[0].text = line[0].text.replace(/^\s+/, ''))) line.shift();
+      while (line.length && !(line[line.length - 1].text = line[line.length - 1].text.replace(/\s+$/, ''))) line.pop();
+    });
+    while (lines.length && !lines[0].length) lines.shift();
+    while (lines.length && !lines[lines.length - 1].length) lines.pop();
+    if (!lines.length) return null;
+    var content = [];
+    lines.forEach(function (line, i) {
+      if (i) content.push({ type: 'hardBreak' });
+      line.forEach(function (r) { content = content.concat(textNodes(r.text, r.marks)); });
+    });
+    return { type: 'paragraph', content: content };
+  }
+  function isList(n) { return n.type === 'bulletList' || n.type === 'orderedList'; }
+  function isItem(n) { return n.type === 'listItem'; }
+  JR.htmlToAdf = function (html) {
+    var src = html == null ? '' : String(html);
+    var root = { content: [] };
+    if (!/<\/?[a-z][^>]*>/i.test(src)) {
+      decodeEntities(src).replace(/\r\n?/g, '\n').split(/\n{2,}/).forEach(function (para) {
+        var runs = [];
+        para.split('\n').forEach(function (line, i) {
+          if (i) runs.push({ br: true });
+          runs.push({ text: line, marks: [] });
+        });
+        var p = paragraphOf(runs);
+        if (p) root.content.push(p);
+      });
+      return root.content;
+    }
+    // frames: the root, then open lists and list items
+    var stack = [root], runs = null, marks = [];
+    function top() { return stack[stack.length - 1]; }
+    // ends the current paragraph at a block boundary; marks left open by
+    // unclosed tags end with it
+    function flush() {
+      var p = runs && paragraphOf(runs);
+      if (p) top().content.push(p);
+      runs = null;
+      marks = [];
+    }
+    function open(node) { flush(); stack.push(node); }
+    function pop() {
+      var n = stack.pop();
+      if (!n.content.length) return;
+      // a list item must lead with a paragraph
+      if (isItem(n) && n.content[0].type !== 'paragraph') n.content.unshift({ type: 'paragraph', content: [] });
+      top().content.push(n);
+    }
+    // close the nearest open frame that matches, and everything inside it
+    function close(match) {
+      flush();
+      for (var i = stack.length - 1; i > 0; i--) {
+        if (match(stack[i])) { while (stack.length > i) pop(); return; }
+      }
+    }
+    function inline(run) {
+      if (!runs) {
+        if (!run.br && !/\S/.test(run.text)) return;
+        if (isList(top())) stack.push({ type: 'listItem', content: [] });
+        runs = [];
+      }
+      runs.push(run);
+    }
+    function activeMarks() {
+      return marks.filter(function (t, i) { return marks.indexOf(t) === i; });
+    }
+    src = src.replace(/<(script|style)[\s\S]*?<\/\1\s*>/gi, '').replace(/<!--[\s\S]*?-->/g, '');
+    var re = /<(\/?)([a-z][a-z0-9]*)[^>]*>|([^<]+|<)/gi, m;
+    while ((m = re.exec(src))) {
+      if (m[3] != null) {
+        inline({ text: decodeEntities(m[3].replace(/[ \t\r\n]+/g, ' ')), marks: activeMarks() });
+        continue;
+      }
+      var end = !!m[1], tag = m[2].toLowerCase();
+      if (MARK_TAGS[tag]) {
+        var k = marks.lastIndexOf(MARK_TAGS[tag]);
+        if (!end) marks.push(MARK_TAGS[tag]);
+        else if (k !== -1) marks.splice(k, 1);
+      } else if (tag === 'br') inline({ br: true });
+      else if (tag === 'ul' || tag === 'ol') {
+        if (end) close(isList);
+        else {
+          // a list straight inside a list (pasted HTML does this) nests
+          // under the previous item; ADF lists hold only list items
+          flush();
+          if (isList(top())) {
+            var items = top().content, prev = items[items.length - 1];
+            if (prev && isItem(prev)) stack.push(items.pop());
+            else stack.push({ type: 'listItem', content: [] });
+          }
+          open({ type: tag === 'ul' ? 'bulletList' : 'orderedList', content: [] });
+        }
+      } else if (tag === 'li') {
+        if (end || isItem(top())) close(isItem);
+        if (!end) {
+          if (!isList(top())) open({ type: 'bulletList', content: [] });
+          open({ type: 'listItem', content: [] });
+        }
+      } else if (BLOCK_TAGS.test(tag)) flush();
+    }
+    flush();
+    while (stack.length > 1) pop();
+    return root.content;
+  };
 
   // Headway priority letters -> Jira's default priority names
   JR.PRIORITY_NAMES = {
@@ -138,6 +305,17 @@
     var key = RM.typeOf(state, obj, kind).key;
     var r = info && info.types && info.types.byKey && info.types.byKey[key];
     return r ? r.name : RM.jiraTypeName(state, key);
+  }
+  // a linked issue whose current Jira type (r: fetchRemote record) is not
+  // the one its Headway type maps to now: fills e with from/to and returns
+  // it, else null. Needs the remote type and the resolved target's id.
+  function retypeOf(info, state, obj, kind, r, e) {
+    if (!r || !r.type) return null;
+    var key = RM.typeOf(state, obj, kind).key;
+    var t = info.types && info.types.byKey && info.types.byKey[key];
+    if (!t || !t.id || lc(t.name) === lc(r.type)) return null;
+    e.from = r.type; e.to = t.name; e.toId = t.id; e.toSubtask = !!t.subtask; e.fromSubtask = !!r.subtask;
+    return e;
   }
   function isSubtask(info, state, st) {
     var key = RM.typeOf(state, st, 'story').key;
@@ -161,16 +339,20 @@
     var meta = state.meta;
     var phase = null;
     state.phases.forEach(function (p) { if (p.id === it.phaseId) phase = p; });
-    var checklist = cfg.pushStories ? '' : it.stories.map(function (s) {
-      return (s.done ? '[x] ' : '[ ] ') + s.title;
-    }).join('\n');
+    var checklist = cfg.pushStories || !it.stories.length ? [] : [heading('Stories'), {
+      type: 'bulletList',
+      content: it.stories.map(function (s) {
+        return { type: 'listItem', content: [{ type: 'paragraph', content: [
+          { type: 'text', text: (s.done ? '☑ ' : '☐ ') + (s.title || '(untitled)') }] }] };
+      })
+    }];
     var f = {
       project: { key: cfg.project },
       issuetype: { name: typeName(info, state, it, 'feature') },
       summary: it.feature || '(untitled)',
-      description: JR.adf(joinSections([
-        RM.htmlToText(it.description),
-        checklist ? 'Stories:\n' + checklist : '',
+      description: JR.adfDoc(joinSections([
+        JR.htmlToAdf(it.description),
+        checklist,
         section('Enables', it.enables),
         section('Out of scope', it.outOfScope),
         section('External dependencies', it.extDeps),
@@ -195,8 +377,8 @@
       project: { key: cfg.project },
       issuetype: { name: typeName(info, state, st, 'story') },
       summary: st.title || '(untitled)',
-      description: JR.adf(joinSections([
-        RM.htmlToText(st.description),
+      description: JR.adfDoc(joinSections([
+        JR.htmlToAdf(st.description),
         section('Acceptance criteria', st.ac)
       ])),
       labels: ['feature-' + slug(it.feature), it.workstream ? 'ws-' + slug(it.workstream) : '']
@@ -294,7 +476,7 @@
     var remote = bare ? info : (info.remote || {});
     if (bare) info = { remote: remote };
     var meta = state.meta;
-    var plan = { epics: [], features: [], stories: [], updates: [], links: [], storyLinks: [], pulls: [], transitions: [], missing: [], milestones: [],
+    var plan = { epics: [], features: [], stories: [], updates: [], links: [], storyLinks: [], pulls: [], transitions: [], missing: [], milestones: [], retypes: [],
       sprints: null, notes: (info.notes || []).slice() };
     // stories nest under their feature only as sub-tasks; any other type
     // sits beside the feature (same level) and is tied to it with a link
@@ -343,6 +525,8 @@
         var uf = {}; Object.keys(fields).forEach(function (k) { if (k !== 'project' && k !== 'issuetype') uf[k] = fields[k]; });
         entry.key = it.jiraKey; entry.fields = uf;
         plan.updates.push(entry);
+        var rt = retypeOf(info, state, it, 'feature', remote[it.jiraKey], { kind: 'feature', id: it.id, key: it.jiraKey, title: it.feature, parentKey: null });
+        if (rt) plan.retypes.push(rt);
         // done is sticky in both directions: Jira's Done comes back to
         // Headway; Headway's Done moves the Jira issue to a done status
         var r = remote[it.jiraKey];
@@ -365,6 +549,9 @@
             var suf = {}; Object.keys(sf).forEach(function (k) { if (k !== 'project' && k !== 'issuetype') suf[k] = sf[k]; });
             se.key = st.jiraKey; se.fields = suf;
             plan.updates.push(se);
+            var srt = retypeOf(info, state, st, 'story', remote[st.jiraKey],
+              { kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, parentKey: it.jiraKey || null });
+            if (srt) plan.retypes.push(srt);
             var sr = remote[st.jiraKey];
             if (sr && sr.done && !st.done) plan.pulls.push({ kind: 'story', id: st.id, itemId: it.id, key: st.jiraKey, title: st.title, done: true, status: sr.status });
             if (sr && !sr.done && st.done) plan.transitions.push({ kind: 'story', id: st.id, key: st.jiraKey, title: st.title });
@@ -441,7 +628,7 @@
     plan.counts = {
       create: plan.epics.length + plan.features.length + plan.stories.length,
       update: plan.updates.length, link: plan.links.length, pull: plan.pulls.length, missing: plan.missing.length,
-      done: plan.transitions.length,
+      done: plan.transitions.length, retype: plan.retypes.length,
       sprintsCreate: plan.sprints ? plan.sprints.create.length : 0,
       sprintAssign: plan.sprints ? plan.sprints.assign.length : 0
     };
@@ -529,7 +716,8 @@
   };
 
   // ------------------------------------------------------------ discover
-  // { KEY: { summary, done, status } | null (not found) } — one GET per key,
+  // { KEY: { summary, done, status, type, typeId, subtask } | null (not
+  // found) } — one GET per key,
   // a few in flight; a bad key must not sink the whole sync
   JR.fetchRemote = function (client, keys, onProgress) {
     var out = {}, i = 0, done = 0;
@@ -537,10 +725,12 @@
     function next() {
       if (i >= uniq.length) return Promise.resolve();
       var key = uniq[i++];
-      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status').then(function (iss) {
+      return client.get('/rest/api/3/issue/' + encodeURIComponent(key) + '?fields=summary,status,issuetype').then(function (iss) {
         var st = iss && iss.fields && iss.fields.status;
+        var ty = iss && iss.fields && iss.fields.issuetype;
         out[key] = { summary: iss && iss.fields ? iss.fields.summary : '',
-          done: !!(st && st.statusCategory && st.statusCategory.key === 'done'), status: st ? st.name : '' };
+          done: !!(st && st.statusCategory && st.statusCategory.key === 'done'), status: st ? st.name : '',
+          type: ty ? ty.name || '' : '', typeId: ty ? ty.id || null : null, subtask: !!(ty && ty.subtask) };
       }, function (err) {
         if (err && err.status === 404) out[key] = null; else throw err;
       }).then(function () {
@@ -554,7 +744,7 @@
     return Promise.all(lanes).then(function () { return out; });
   };
   // the project's issue types resolved per Headway type key:
-  // { byKey: { key: { name, subtask } }, known, notes }
+  // { byKey: { key: { name, subtask, id } }, known, notes }
   JR.resolveTypes = function (issueTypes, state) {
     var list = Array.isArray(issueTypes) ? issueTypes : [];
     function byName(n) { return n ? list.filter(function (t) { return lc(t.name) === lc(n); })[0] : null; }
@@ -571,6 +761,7 @@
         if (hit) out.notes.push('Type “' + want + '” (' + t.label + ') is not in the project; using “' + hit.name + '”');
       }
       out.byKey[t.key] = { name: hit ? hit.name : want, subtask: !!(hit && hit.subtask) };
+      if (hit && hit.id != null) out.byKey[t.key].id = String(hit.id);
     });
     return out;
   };
@@ -754,8 +945,41 @@
       });
     }, Promise.resolve()).then(function () { return made; });
   }
+  // Jira Cloud's bulk move (async, needs the "Make bulk changes" global
+  // permission): the only way across the sub-task boundary, and the fallback
+  // when a plain type edit is refused. Jira infers field/status defaults.
+  JR.MOVE_POLL_MS = 1000;
+  JR.MOVE_TIMEOUT_MS = 60000;
+  function wait(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+  function bulkMove(client, r, parentKey) {
+    var target = r.key.replace(/-\d+$/, '') + ',' + r.toId + (r.toSubtask ? ',' + parentKey : '');
+    var map = {};
+    map[target] = { inferClassificationDefaults: true, inferFieldDefaults: true, inferStatusDefaults: true,
+      inferSubtaskTypeDefault: true, issueIdsOrKeys: [r.key] };
+    var until = Date.now() + JR.MOVE_TIMEOUT_MS;
+    return client.post('/rest/api/3/bulk/issues/move', { sendBulkNotification: false, targetToSourcesMapping: map }).then(function (res) {
+      var id = res && res.taskId;
+      if (!id) throw new Error('Jira did not start the move');
+      function poll() {
+        return client.get('/rest/api/3/bulk/queue/' + encodeURIComponent(id)).then(function (q) {
+          var st = q && q.status;
+          if (st === 'COMPLETE') {
+            var failed = q.failedAccessibleIssues || {}, msgs = [];
+            Object.keys(failed).forEach(function (k) { msgs = msgs.concat(failed[k] || []); });
+            if (msgs.length || Object.keys(failed).length) throw new Error(msgs.join('; ') || 'Jira could not move the issue');
+            if (q.invalidOrInaccessibleIssueCount) throw new Error('the issue is invalid or not accessible to this login');
+            return;
+          }
+          if (st === 'FAILED' || st === 'DEAD' || st === 'CANCELLED') throw new Error('the move task ended ' + st);
+          if (Date.now() >= until) throw new Error('the move did not finish within ' + Math.round(JR.MOVE_TIMEOUT_MS / 1000) + 's');
+          return wait(JR.MOVE_POLL_MS).then(poll);
+        });
+      }
+      return poll();
+    });
+  }
   JR.apply = function (plan, client, onProgress) {
-    var result = { epicKeys: {}, itemKeys: {}, storyKeys: {}, created: 0, updated: 0, linked: 0, storyLinked: 0, transitioned: 0,
+    var result = { epicKeys: {}, itemKeys: {}, storyKeys: {}, created: 0, updated: 0, retyped: 0, linked: 0, storyLinked: 0, transitioned: 0,
       sprintsCreated: 0, sprintAssigned: 0, sprintIds: {}, errors: [], droppedFields: [] };
     var progress = onProgress || function () {};
     var dropped = {};
@@ -788,10 +1012,33 @@
         Object.keys(dropped).forEach(function (f) { dropField(plan.stories, f); dropField(plan.updates, f); });
         return bulkCreate(client, ready, 'stories', result, progress, dropped);
       })
-      // 3. stories, then updates one by one
+      // 3. stories, then type changes (before the updates, so those carry
+      //    fields valid for the new type), then updates one by one
       .then(function (n) {
         result.created += n;
         plan.stories.forEach(function (s) { if (s.key) result.storyKeys[s.id] = s.key; });
+        var retypes = plan.retypes || [], i = 0;
+        return retypes.reduce(function (p, r) {
+          return p.then(function () {
+            i += 1;
+            progress('Changing type ' + i + ' of ' + retypes.length + '…');
+            // a story's parent may be a feature created a moment ago
+            var parentKey = r.parentKey || (r.itemId && result.itemKeys[r.itemId]) || null;
+            var move;
+            if (r.fromSubtask !== r.toSubtask) {
+              move = r.toSubtask && !parentKey ? Promise.reject(new Error('no parent issue to move it under'))
+                : bulkMove(client, r, parentKey);
+            } else {
+              move = client.put('/rest/api/3/issue/' + encodeURIComponent(r.key), { fields: { issuetype: { id: r.toId } } })
+                .then(null, function () { return bulkMove(client, r, parentKey); });
+            }
+            return move.then(function () { result.retyped += 1; }, function (err) {
+              result.errors.push(r.key + ' ' + r.title + ': could not change type ' + r.from + ' → ' + r.to + ': ' + errText(err));
+            });
+          });
+        }, Promise.resolve());
+      })
+      .then(function () {
         Object.keys(dropped).forEach(function (f) { dropField(plan.updates, f); });
         var i = 0;
         function put(u, retry) {
@@ -993,17 +1240,20 @@
     }
     (state.items || []).forEach(function (it) {
       if (it.milestone || !JR.inScope(state, scope, it)) return;
-      parts.push([it.num, it.jiraKey || '', it.feature, RM.htmlToText(it.description || ''), it.epic || '', it.workstream || '',
+      parts.push([it.num, it.jiraKey || '', it.feature, it.description || '', it.epic || '', it.workstream || '',
         it.size || '', it.priority || '', it.deadline || '', it.startDay, it.durDays, it.done ? 1 : 0, it.phaseId,
-        depNums(it), (it.assignees || []).join(','), RM.htmlToText(it.enables || ''), RM.htmlToText(it.outOfScope || ''),
-        RM.htmlToText(it.extDeps || ''), RM.htmlToText(it.notes || ''),
+        depNums(it), (it.assignees || []).join(','), it.enables || '', it.outOfScope || '',
+        it.extDeps || '', it.notes || '',
         (it.stories || []).map(function (st) {
           return [st.jiraKey || '', st.title, st.done ? 1 : 0, st.priority || '', st.deadline || '', st.startDay, st.durDays,
-            (st.assignees || []).join(','), RM.htmlToText(st.description || ''), RM.htmlToText(st.ac || '')].join('');
+            (st.assignees || []).join(','), st.description || '', st.ac || ''].join('');
         }).join('')].join(''));
     });
     var ej = state.epicJira || {};
     parts.push(Object.keys(ej).sort().map(function (k) { return k + '=' + ej[k]; }).join(','));
+    // the description format pushed to Jira: bumping it resyncs every
+    // document once (adf1: rich text as formatted ADF, spec §4)
+    parts.push('adf1');
     var str = parts.join('\n');
     // FNV-1a keeps the stored value short
     var h = 0x811c9dc5;
@@ -1017,7 +1267,8 @@
     var j = (state && state.meta && state.meta.jira) || {};
     var items = ((state && state.items) || []).filter(function (it) { return !it.milestone; });
     var linked = items.filter(function (it) { return !!it.jiraKey; }).length;
-    var out = { linked: linked, total: items.length, lastSync: j.lastSync || null, project: j.project || '', last: '' };
+    var cfg = JR.cfgFor(state);
+    var out = { linked: linked, total: items.length, lastSync: j.lastSync || null, project: j.project || '', last: '', ws: cfg.workstreams };
     var lc2 = j.lastCounts;
     if (lc2) {
       var bits = [];
@@ -1034,7 +1285,8 @@
     if (!j.lastSync) { out.kind = 'never'; out.label = 'Not synced yet'; return out; }
     out.auto = j.auto !== false;
     if (j.lastErrors) { out.kind = 'error'; out.label = 'Last sync had ' + j.lastErrors + ' problem' + (j.lastErrors === 1 ? '' : 's'); return out; }
-    if (j.syncedHash && JR.fingerprint(state) === j.syncedHash) { out.kind = 'clean'; out.label = 'In sync with ' + j.project; return out; }
+    var sh = JR.syncedHash(state, cfg);
+    if (sh && JR.fingerprint(state, cfg.workstreams) === sh) { out.kind = 'clean'; out.label = 'In sync with ' + j.project; return out; }
     out.kind = 'dirty'; out.label = 'Changes since the last sync';
     return out;
   };
@@ -1073,6 +1325,73 @@
   function app() { return root.HeadwayApp; }
   function docCfg() { return cfgOf(app().ai.state(), null); }
 
+  // ---- the per-person workstream filter (never in the document)
+  function wsStore() {
+    try { return JSON.parse(root.localStorage.getItem(JR.WS_KEY) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function wsStoreSave(all) {
+    try { root.localStorage.setItem(JR.WS_KEY, JSON.stringify(all)); } catch (e) { /* storage blocked */ }
+  }
+  function curDocKey() {
+    var A = app();
+    return A && A.ai && A.ai.docKey ? A.ai.docKey() : 'local';
+  }
+  JR.loadWsFilter = function (docKey) {
+    var e = wsStore()[docKey];
+    return e && Array.isArray(e.ws) ? e.ws : null;
+  };
+  // null removes the entry (All workstreams)
+  JR.saveWsFilter = function (docKey, list) {
+    var all = wsStore();
+    if (!Array.isArray(list)) delete all[docKey];
+    else all[docKey] = { ws: list, synced: (all[docKey] && all[docKey].synced) || null };
+    wsStoreSave(all);
+  };
+  // the sync settings for the open document: its mapping, this machine's
+  // login and this person's (normalised) workstream filter
+  JR.cfgFor = function (state) {
+    var key = curDocKey();
+    var cfg = cfgOf(state, JR.credsFor(state));
+    cfg.workstreams = JR.normWsFilter(state, JR.loadWsFilter(key));
+    cfg.docKey = key;
+    return cfg;
+  };
+  // the fingerprint the last sync of this scope recorded: the document's
+  // for an unfiltered sync, this machine's for a filtered one
+  JR.syncedHash = function (state, cfg) {
+    if (!cfg || !cfg.workstreams) return (state && state.meta && state.meta.jira && state.meta.jira.syncedHash) || null;
+    var e = wsStore()[cfg.docKey || curDocKey()];
+    return (e && e.synced) || null;
+  };
+  // a filtered sync records its fingerprint here; an unfiltered one is
+  // recorded by the caller in meta.jira.syncedHash
+  JR.markSynced = function (cfg, fp) {
+    if (!cfg || !cfg.workstreams) return;
+    var all = wsStore(), key = cfg.docKey || curDocKey();
+    all[key] = { ws: (all[key] && all[key].ws) || cfg.workstreams, synced: fp };
+    wsStoreSave(all);
+  };
+  // record a finished sync of cfg's scope; call inside a commit with its state
+  function recordSynced(s, cfg) {
+    var fp = JR.fingerprint(s, cfg.workstreams);
+    if (cfg.workstreams) JR.markSynced(cfg, fp);
+    else { s.meta.jira = s.meta.jira || {}; s.meta.jira.syncedHash = fp; }
+  }
+  JR.recordSynced = recordSynced;
+  // the Sync dialog's ticked list; the default workstream only when used or picked
+  JR.wsFilterHtml = function (state, list) {
+    var dn = RM.defaultWsName(state);
+    var all = !Array.isArray(list);
+    var opts = JR.wsOptions(state).filter(function (w) {
+      return w !== dn || (!all && list.indexOf(w) !== -1) || (state.items || []).some(function (it) { return !it.milestone && JR.wsOf(state, it) === dn; });
+    });
+    return '<div class="m-sec jr-ws"><label>Workstreams</label><div class="jr-ws-list">' +
+      '<label><input type="checkbox" data-jr-ws-all' + (all ? ' checked' : '') + '> All workstreams</label>' +
+      opts.map(function (w) {
+        return '<label><input type="checkbox" data-jr-ws="' + esc(w) + '"' + (!all && list.indexOf(w) !== -1 ? ' checked' : '') + (all ? ' disabled' : '') + '> ' + esc(w) + '</label>';
+      }).join('') + '</div></div>';
+  };
+
   JR.renderStatus = function (btn, state) {
     if (!btn) return;
     var st = JR.status(state);
@@ -1090,10 +1409,12 @@
   // progress, a toast reports the outcome, and the keys / done flags land
   // in the document through one commit. Nothing here needs a dialog open.
   // opts: { quiet } — an automatic run only speaks up about problems;
-  // { resume } — the caller already opened JR.job (auto-sync discovery)
+  // { resume } — the caller already opened JR.job (auto-sync discovery);
+  // { cfg } — the settings the plan was made with (its workstream scope)
   JR.runSync = function (plan, client, info, opts) {
     var A = app();
     opts = opts || {};
+    var cfg = opts.cfg || JR.cfgFor(A.ai.state());
     if (JR.job && !opts.resume) { A.toast('A Jira sync is already running'); return Promise.resolve(null); }
     var title = A.ai.state().meta.title;
     JR.job = { progress: 'Starting…', title: title, startedAt: Date.now(), auto: !!opts.quiet };
@@ -1120,10 +1441,11 @@
         s.meta.jira.lastErrors = result.errors.length;
         s.meta.jira.lastCounts = { created: result.created, updated: result.updated, linked: result.linked,
           sprints: result.sprintAssigned, done: result.transitioned, pulled: plan.pulls.length };
-        s.meta.jira.syncedHash = JR.fingerprint(s);
+        recordSynced(s, cfg);
       });
       if (!opts.quiet || result.errors.length) {
         A.toast('Jira sync: ' + result.created + ' created, ' + result.updated + ' updated' +
+          (result.retyped ? ', ' + result.retyped + ' issue type' + (result.retyped === 1 ? '' : 's') + ' changed' : '') +
           (result.linked ? ', ' + result.linked + ' linked' : '') +
           (result.sprintAssigned ? ', ' + result.sprintAssigned + ' placed in sprints' : '') +
           (result.transitioned ? ', ' + result.transitioned + ' marked done in Jira' : '') +
@@ -1168,8 +1490,9 @@
     var j = (state.meta && state.meta.jira) || {};
     if (!JR.autoEnabled(state) || !JR.hasCreds() || !j.project) return null;
     if (!j.lastSync && !JR.linkedOnce(state)) return null;
-    var fp = JR.fingerprint(state);
-    if (fp === j.syncedHash || fp === JR.autoFailedHash) return null;
+    var cfg = JR.cfgFor(state);
+    var fp = JR.fingerprint(state, cfg.workstreams);
+    if (fp === JR.syncedHash(state, cfg) || fp === JR.autoFailedHash) return null;
     return fp;
   };
   JR.autoTick = function () {
@@ -1179,7 +1502,7 @@
     var fp = JR.autoDue(state);
     if (!fp) return Promise.resolve(false);
     var creds = JR.credsFor(state);
-    var cfg = cfgOf(state, creds);
+    var cfg = JR.cfgFor(state);
     if (!creds.site) return Promise.resolve(false);
     var client = JR.client(creds);
     JR.job = { progress: 'Looking at Jira…', title: state.meta.title, startedAt: Date.now(), auto: true };
@@ -1190,11 +1513,12 @@
       if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done) {
         // nothing Jira needs — remember this shape so the tick stays quiet
         JR.job = null;
-        A.ai.commit('jira sync', function (s) { s.meta.jira = s.meta.jira || {}; s.meta.jira.syncedHash = JR.fingerprint(s); });
+        if (cfg.workstreams) JR.markSynced(cfg, JR.fingerprint(state, cfg.workstreams));
+        else A.ai.commit('jira sync', function (s) { recordSynced(s, cfg); });
         JR.refreshStatus();
         return true;
       }
-      return JR.runSync(plan, client, info, { quiet: true, resume: true, fingerprint: fp }).then(function () { return true; });
+      return JR.runSync(plan, client, info, { quiet: true, resume: true, fingerprint: fp, cfg: cfg }).then(function () { return true; });
     }, function (err) {
       JR.job = null;
       JR.autoFailedHash = fp;
@@ -1228,13 +1552,14 @@
       body = '<ul class="jr-plan">' +
         line(r.created, 'issue' + (r.created === 1 ? '' : 's') + ' created') +
         line(r.updated, 'issue' + (r.updated === 1 ? '' : 's') + ' updated') +
+        line(r.retyped, 'issue type' + (r.retyped === 1 ? '' : 's') + ' changed') +
         line(r.linked, 'link' + (r.linked === 1 ? '' : 's') + ' added') +
         line(r.sprintsCreated, 'sprint' + (r.sprintsCreated === 1 ? '' : 's') + ' created') +
         line(r.sprintAssigned, 'issue' + (r.sprintAssigned === 1 ? '' : 's') + ' placed in sprints') +
         line(r.transitioned, 'issue' + (r.transitioned === 1 ? '' : 's') + ' marked done in Jira') +
         line(lr.plan.pulls.length, 'Done flag' + (lr.plan.pulls.length === 1 ? '' : 's') + ' read back') +
         '</ul>' + list('Problems', r.errors);
-      if (!r.created && !r.updated && !r.linked && !r.sprintAssigned && !r.transitioned && !lr.plan.pulls.length && !r.errors.length) body = '<div class="m-hint">Nothing changed.</div>';
+      if (!r.created && !r.updated && !r.retyped && !r.linked && !r.sprintAssigned && !r.transitioned && !lr.plan.pulls.length && !r.errors.length) body = '<div class="m-hint">Nothing changed.</div>';
     }
     A.openModal('<div class="modal" style="width:520px">' +
       '<div class="m-head"><h2>Last Jira sync</h2><button class="p-close" data-m="x"><i data-lucide="x"></i></button></div>' +
@@ -1253,6 +1578,7 @@
     var lastLine = st.lastSync && st.kind !== 'busy' ? 'Last sync ' + ago(st.lastSync) + (st.last ? ': ' + st.last : '') : '';
     A.openDropdown(anchor, [
       { label: esc(detail), disabled: true },
+      st.ws ? { label: esc('Syncing: ' + st.ws.join(', ')), disabled: true } : null,
       lastLine ? { label: esc(lastLine), disabled: true } : null,
       { sep: true },
       { icon: 'refresh-cw', label: 'Sync now…', disabled: !!JR.job, fn: function () { JR.syncModal(); } },
@@ -1435,7 +1761,7 @@
     var A = app();
     if (!A.ai.hasDoc()) { A.toast('Open a project first'); return; }
     var creds = JR.credsFor(A.ai.state());
-    var cfg = cfgOf(A.ai.state(), creds);
+    var cfg = JR.cfgFor(A.ai.state());
     function shell(body, foot) {
       return '<div class="modal" style="width:540px">' +
         '<div class="m-head"><h2>Sync with Jira</h2><button class="p-close" data-m="x"><i data-lucide="x"></i></button></div>' +
@@ -1455,22 +1781,42 @@
     var client = JR.client(creds);
     var state = A.ai.state();
     var plan = null, info = null;
-    A.openModal(shell('<div id="jrBody" class="m-hint">Looking at Jira…</div>', '<button data-m="x2">Cancel</button><button data-m="go" class="primary" disabled>Apply</button>'), function (host) {
+    A.openModal(shell('<div id="jrWs"></div><div id="jrBody" class="m-hint">Looking at Jira…</div>', '<button data-m="x2">Cancel</button><button data-m="go" class="primary" disabled>Apply</button>'), function (host) {
       var body = host.querySelector('#jrBody');
+      var wsHost = host.querySelector('#jrWs');
       var go = host.querySelector('[data-m=go]');
       var cancel = host.querySelector('[data-m=x2]');
+      var gen = 0;
       host.querySelector('[data-m=x]').onclick = A.closeModal;
       cancel.onclick = A.closeModal;
-      JR.discover(client, state, cfg, function (msg) { body.textContent = msg; }).then(function (inf) {
-        info = inf;
-        plan = JR.plan(state, cfg, info);
+      // look at Jira and plan with the current filter; a newer look wins
+      function look() {
+        var my = ++gen;
+        cfg = JR.cfgFor(state);
+        plan = null; info = null;
+        go.disabled = true;
+        wsHost.innerHTML = JR.wsFilterHtml(state, cfg.workstreams);
+        body.textContent = 'Looking at Jira…';
+        JR.discover(client, state, cfg, function (msg) { if (my === gen) body.textContent = msg; }).then(function (inf) {
+          if (my !== gen) return;
+          info = inf;
+          plan = JR.plan(state, cfg, info);
+          showPlan();
+        }, function (err) {
+          if (my !== gen) return;
+          if (root.console) console.error('Jira discovery failed', err);
+          body.innerHTML = '<div class="m-hint">Could not reach Jira: ' + esc(errText(err)) + '</div>';
+        });
+      }
+      function showPlan() {
         var c = plan.counts;
-        if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done) { body.innerHTML = '<div class="m-hint">Nothing to sync.</div>' + list('Notes', plan.notes); return; }
+        if (!c.create && !c.update && !c.pull && !c.link && !c.sprintAssign && !c.done && !c.retype) { body.innerHTML = '<div class="m-hint">Nothing to sync.</div>' + list('Notes', plan.notes); return; }
         body.innerHTML = '<ul class="jr-plan">' +
           line(plan.epics.length, esc(RM.levelLabel(state, 'epic', plan.epics.length !== 1).toLowerCase()) + ' to create in ' + esc(cfg.project)) +
           line(plan.features.length, esc(RM.levelLabel(state, 'feature', plan.features.length !== 1).toLowerCase()) + ' to create') +
           line(plan.stories.length, esc(RM.levelLabel(state, 'story', plan.stories.length !== 1).toLowerCase()) + ' to create') +
           line(c.update, 'linked issue' + (c.update === 1 ? '' : 's') + ' to update') +
+          line(c.retype, 'issue type' + (c.retype === 1 ? '' : 's') + ' to change') +
           line(c.link, 'dependency link' + (c.link === 1 ? '' : 's') + ' to add') +
           line(c.sprintsCreate, 'sprint' + (c.sprintsCreate === 1 ? '' : 's') + ' to create on ' + esc(plan.sprints ? plan.sprints.boardName : '')) +
           line(c.sprintAssign, 'issue' + (c.sprintAssign === 1 ? '' : 's') + ' to place in sprints') +
@@ -1478,24 +1824,43 @@
           line(c.pull, 'Done flag' + (c.pull === 1 ? '' : 's') + ' to read back from Jira') +
           '</ul>' +
           '<div class="m-hint">' +
+          (cfg.workstreams ? esc('Syncing only: ' + cfg.workstreams.join(', ') + '. ') : '') +
           (info.startField ? 'Start date → ' + esc(info.startFieldName || info.startField) + ', end → Due date; epics span their features. ' : 'Only Due dates (no Start date field). ') +
           (plan.people.total ? (plan.people.total - plan.people.unresolved.length) + ' of ' + plan.people.total + ' people matched to Jira accounts. ' : '') +
           (plan.milestones.length ? plan.milestones.length + ' milestone' + (plan.milestones.length === 1 ? '' : 's') + ' skipped. ' : '') +
           'Apply runs in the background; the sync button in the toolbar shows progress and the result.</div>' +
           list('People not found in Jira (left unassigned)', plan.people.unresolved) +
           list('Notes', plan.notes) +
+          list('Issue types to change', plan.retypes.map(function (r) { return r.key + ' ' + r.title + ': ' + r.from + ' → ' + r.to; })) +
           list('Done state from Jira', plan.pulls.map(function (p) { return p.key + ' ' + p.title + ' → ' + (p.done ? 'done' : 'not done') + ' (' + p.status + ')'; })) +
           list('Keys not found in Jira (left alone)', plan.missing.map(function (m) { return m.key + ' ' + m.title; })) +
           list('Milestones already in Jira (never updated — delete them there if unwanted)', plan.milestones.filter(function (m) { return m.key; }).map(function (m) { return m.key + ' ' + m.title; }));
         go.disabled = false;
-      }, function (err) {
-        if (root.console) console.error('Jira discovery failed', err);
-        body.innerHTML = '<div class="m-hint">Could not reach Jira: ' + esc(errText(err)) + '</div>';
+      }
+      // the ticked list: unticking All frees the boxes; the picked boxes are
+      // the filter (none picked = All); every saved change plans again
+      wsHost.addEventListener('change', function (e) {
+        var key = cfg.docKey;
+        if (e.target.matches('[data-jr-ws-all]')) {
+          if (!e.target.checked) {
+            Array.prototype.forEach.call(wsHost.querySelectorAll('[data-jr-ws]'), function (b) { b.disabled = false; });
+            return;
+          }
+          if (!cfg.workstreams) { wsHost.innerHTML = JR.wsFilterHtml(state, null); return; }
+          JR.saveWsFilter(key, null);
+        } else if (e.target.matches('[data-jr-ws]')) {
+          var picked = Array.prototype.filter.call(wsHost.querySelectorAll('[data-jr-ws]'), function (b) { return b.checked; })
+            .map(function (b) { return b.getAttribute('data-jr-ws'); });
+          JR.saveWsFilter(key, picked.length ? picked : null);
+        } else return;
+        JR.refreshStatus();
+        look();
       });
+      look();
       go.onclick = function () {
         if (!plan) return;
         A.closeModal();
-        JR.runSync(plan, client, info);
+        JR.runSync(plan, client, info, { cfg: cfg });
       };
     });
   };

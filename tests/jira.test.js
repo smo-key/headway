@@ -143,7 +143,7 @@ eq(plan.sprints.create, [{ num: 2, name: 'Sprint 2', start: '2026-08-10', end: '
 eq(plan.sprints.assign.map(function (a) { return a.ref.kind + ':' + a.ref.id + '→' + a.num + (a.sprintId ? '#' + a.sprintId : ''); }),
   ['feature:a→1#501', 'story:s2→1#501', 'feature:b→2', 'feature:d→1#501'],
   'scheduled features are placed; sub-task stories follow their parent; the Bug story (not a subtask) is placed by its feature’s day; the milestone is skipped');
-eq(plan.counts, { create: 4, update: 4, link: 2, pull: 1, missing: 1, done: 2, sprintsCreate: 1, sprintAssign: 4 }, 'counts summarise the plan');
+eq(plan.counts, { create: 4, update: 4, link: 2, pull: 1, missing: 1, done: 2, retype: 0, sprintsCreate: 1, sprintAssign: 4 }, 'counts summarise the plan');
 eq(JR.keysOf(state, cfg), ['HW-20', 'HW-10', 'HW-99', 'HW-30'], 'keysOf lists every linked key except milestones');
 var planNoBoard = JR.plan(state, cfg, { remote: info.remote, types: info.types, startField: null, accounts: {}, board: null });
 eq(planNoBoard.sprints, null, 'no board, no sprint work');
@@ -199,6 +199,58 @@ eq(JR.wsOptions(wsState), ['Data', 'Web', RM.defaultWsName(wsState)], 'wsOptions
 eq(JR.normWsFilter(wsState, ['Data', 'Gone']), ['Data'], 'normWsFilter drops names no longer in the document');
 eq(JR.normWsFilter(wsState, ['Gone']), null, 'normWsFilter falls back to all when nothing valid is left');
 eq(JR.normWsFilter(wsState, null), null, 'normWsFilter of null is all');
+
+// per-person filter storage (a stub localStorage; no HeadwayApp, so the docKey is 'local')
+var lsData = {};
+global.localStorage = {
+  getItem: function (k) { return Object.prototype.hasOwnProperty.call(lsData, k) ? lsData[k] : null; },
+  setItem: function (k, v) { lsData[k] = String(v); },
+  removeItem: function (k) { delete lsData[k]; }
+};
+eq(JR.WS_KEY, 'headway-jira-ws-v1', 'the filter storage key');
+JR.saveWsFilter('d/p', ['Data']);
+eq(JR.loadWsFilter('d/p'), ['Data'], 'a saved filter loads back for its docKey');
+eq(JR.loadWsFilter('d/q'), null, 'another docKey has no filter');
+eq(JSON.parse(lsData[JR.WS_KEY])['d/p'].ws, ['Data'], 'stored as { docKey: { ws } }');
+JR.saveWsFilter('d/p', null);
+ok(!('d/p' in JSON.parse(lsData[JR.WS_KEY])), 'saving null removes the entry');
+eq(JR.cfgFor(wsState).workstreams, null, 'cfgFor without a saved filter syncs all workstreams');
+JR.saveWsFilter('local', ['Gone']);
+eq(JR.cfgFor(wsState).workstreams, null, 'cfgFor normalises a stale filter to all');
+JR.saveWsFilter('local', ['Web', 'Data']);
+var fCfg = JR.cfgFor(wsState);
+eq(fCfg.workstreams, ['Web', 'Data'], 'cfgFor reads the filter for the open document');
+var shState = RM.clone(wsState);
+shState.meta.jira.syncedHash = 'doc-hash';
+eq(JR.syncedHash(shState, fCfg), null, 'a filtered syncedHash reads the local entry, not the document');
+var fFp = JR.fingerprint(shState, fCfg.workstreams);
+JR.markSynced(fCfg, fFp);
+eq(JR.syncedHash(shState, fCfg), fFp, 'markSynced records the filtered fingerprint locally');
+eq(shState.meta.jira.syncedHash, 'doc-hash', 'a filtered sync leaves meta.jira.syncedHash alone');
+eq(JR.loadWsFilter('local'), ['Web', 'Data'], 'markSynced keeps the saved filter');
+eq(JR.syncedHash(shState, JR.cfgOf(shState, {})), 'doc-hash', 'an unfiltered syncedHash reads the document');
+JR.saveWsFilter('local', null);
+eq(JR.cfgFor(wsState).workstreams, null, 'clearing the filter syncs all again');
+
+// the Sync dialog's ticked list
+var wsAll = JR.wsFilterHtml(wsState, null);
+ok(/data-jr-ws-all[^>]*checked/.test(wsAll), 'list null: All workstreams is checked');
+var wsBoxes = wsAll.match(/<input[^>]*data-jr-ws="[^"]*"[^>]*>/g) || [];
+eq(wsBoxes.length, 3, 'one box per workstream (the default is used by g)');
+ok(wsBoxes.every(function (b) { return / disabled/.test(b); }), 'list null: the per-workstream boxes are disabled');
+var wsSome = JR.wsFilterHtml(wsState, ['Web']);
+ok(!/data-jr-ws-all[^>]*checked/.test(wsSome), 'a list: All is unchecked');
+var someBoxes = wsSome.match(/<input[^>]*data-jr-ws="[^"]*"[^>]*>/g) || [];
+ok(someBoxes.every(function (b) { return !/ disabled/.test(b); }), 'a list: the boxes are enabled');
+eq(someBoxes.filter(function (b) { return / checked/.test(b); }).map(function (b) { return b.match(/data-jr-ws="([^"]*)"/)[1]; }), ['Web'],
+  'a list: exactly its workstreams are checked');
+var noDf = RM.clone(wsState);
+noDf.items = noDf.items.filter(function (it) { return it.workstream; });
+ok((JR.wsFilterHtml(noDf, null).match(/data-jr-ws="/g) || []).length === 2, 'the unused default workstream is not listed');
+ok(JR.wsFilterHtml(noDf, [RM.defaultWsName(noDf)]).indexOf('data-jr-ws="' + RM.defaultWsName(noDf) + '"') !== -1,
+  'the default workstream is listed while the filter names it');
+ok(JR.wsFilterHtml(RM.normalizeState({ meta: { title: 'x' }, items: [{ id: 'z', num: 1, feature: '<b>', workstream: 'A&B' }] }), null)
+  .indexOf('A&amp;B') !== -1, 'workstream names are escaped');
 ok(JR.keysOf(wsState, wsCfg).indexOf('HW-40') === -1 && JR.keysOf(wsState, wsCfg).indexOf('HW-31') !== -1, 'keysOf is scoped to the filter');
 ok(JR.keysOf(wsState, JR.cfgOf(wsState, {})).indexOf('HW-40') !== -1, 'keysOf without a filter keeps every key');
 var pplState = RM.clone(wsState);
@@ -483,13 +535,16 @@ JR.apply(plan, client, null).then(function (result) {
   // deps are stored by id now, but the fingerprint hashes their NUMBERS (the
   // display form) exactly as v1.0.13 did: a doc synced with v1.0.13 still
   // reads clean after its deps migrate to ids (ac098f73:117 = v1.0.13's own
-  // JR.fingerprint over this document, recorded from c3e8da5)
+  // JR.fingerprint over this document, recorded from c3e8da5).
+  // The value moved deliberately with the ADF description format (spec §4:
+  // every document resyncs once): 7a60a53b:122 is that same v1.0.13 string
+  // plus the "\nadf1" format token (117 + 5), so deps still hash by number.
   var v113 = RM.normalizeState({ meta: { title: 'T', timelineStart: '2026-07-27', numWeeks: 20 }, phases: [{ id: 'p1', name: 'P' }],
     items: [{ id: 'a', num: 1, phaseId: 'p1', feature: 'Alpha', jiraKey: 'HW-1', startDay: 0, durDays: 5 },
       { id: 'b', num: 2, phaseId: 'p1', feature: 'Beta', jiraKey: 'HW-2', deps: [1], stories: [{ id: 's1', num: 3, title: 'one', jiraKey: 'HW-3' }] },
       { id: 'c', num: 4, phaseId: 'p1', feature: 'Gamma', deps: [2, 1] }] });
   eq(v113.items[2].deps, ['b', 'a'], 'setup: the v1.0.13 deps migrated to ids');
-  eq(JR.fingerprint(v113), 'ac098f73:117', 'a v1.0.13-shaped doc keeps its v1.0.13 fingerprint after the migration');
+  eq(JR.fingerprint(v113), '7a60a53b:122', 'a v1.0.13-shaped doc hashes its deps by number after the migration (plus the adf1 format token)');
   eq(JR.status(state).kind, 'off', 'no credentials on this machine reads as off');
   JR.hasCreds = function () { return true; };
   eq(JR.status(state).kind, 'never', 'credentials + project but no sync yet');
@@ -555,6 +610,7 @@ JR.apply(plan, client, null).then(function (result) {
     if (opts.method === 'PUT') return reply(204, null);
     return reply(201, null);
   };
+  var goodFetch = JR.fetchImpl;
   return JR.autoTick().then(function (ran) {
     ok(ran === true, 'the tick ran a sync');
     ok(labels[labels.length - 1] === 'jira sync', 'the result was committed');
@@ -573,8 +629,26 @@ JR.apply(plan, client, null).then(function (result) {
     eq(JR.autoDue(doc), null, '…and does not retry until the next change');
     doc.items[0].feature = 'Alpha v4';
     ok(!!JR.autoDue(doc), 'a new change makes it due again');
-    JR.fetchImpl = null;
-    delete globalThis.HeadwayApp;
+    // a filtered run: scoped fingerprint, recorded on this machine only
+    JR.fetchImpl = goodFetch;
+    JR.autoFailedHash = null;
+    JR.saveWsFilter('local', ['Data']);
+    eq(JR.autoDue(doc), JR.fingerprint(doc, ['Data']), 'a filtered auto-sync is due on the scoped fingerprint');
+    var docHash = doc.meta.jira.syncedHash;
+    return JR.autoTick().then(function (ran4) {
+      ok(ran4 === true, 'the filtered tick ran');
+      eq(doc.meta.jira.syncedHash, docHash, 'a filtered sync never writes meta.jira.syncedHash');
+      eq(JR.syncedHash(doc, JR.cfgFor(doc)), JR.fingerprint(doc, ['Data']), 'it records the scoped fingerprint locally');
+      eq(JR.status(doc).kind, 'clean', 'the status reads the filtered scope as clean');
+      eq(JR.status(doc).ws, ['Data'], 'the status carries the filter');
+      eq(JR.autoDue(doc), null, 'nothing more is due in scope');
+      RM.itemById(doc, 'b').feature = 'Beta elsewhere';
+      eq(JR.autoDue(doc), null, 'a change outside the filter is not due');
+      JR.saveWsFilter('local', null);
+      ok(!!JR.autoDue(doc), 'with the filter cleared the document hash applies again');
+      JR.fetchImpl = null;
+      delete globalThis.HeadwayApp;
+    });
   });
 }).then(function () {
   console.log('— apply: out-of-scope blocker key');
@@ -592,6 +666,176 @@ JR.apply(plan, client, null).then(function (result) {
     var outs = lcalls.filter(function (c) { return c[0] === '/rest/api/3/issueLink'; }).map(function (c) { return c[1].outwardIssue.key; });
     ok(outs.indexOf('HW-40') !== -1 && outs.indexOf('HW-41') !== -1, 'apply links to an out-of-scope blocker by its existing key');
   });
+}).then(function () {
+  console.log('— retype on resync');
+  var rtState = RM.normalizeState({
+    meta: { title: 'R', timelineStart: '2026-07-27', numWeeks: 20,
+      itemTypes: [{ key: 'epic', label: 'Epic', icon: 'layers', jira: 'Epic' }, { key: 'feature', label: 'Feature', icon: 'square', jira: 'Story' },
+        { key: 'story', label: 'Story', icon: 'bookmark', jira: 'Sub-task' }],
+      hierarchy: { levels: [{ key: 'epic', types: ['epic'] }, { key: 'feature', types: ['feature'] }, { key: 'story', types: ['story'] }] },
+      jira: { project: 'HW', pushStories: true } },
+    phases: [{ id: 'p1', name: 'P' }],
+    items: [{ id: 'b', num: 1, phaseId: 'p1', feature: 'Beta', workstream: 'Data', type: 'feature', jiraKey: 'HW-10',
+      stories: [{ id: 'x', num: 2, title: 'Ex', type: 'story', jiraKey: 'HW-11' }] }]
+  });
+  var rtCfg = JR.cfgOf(rtState, {});
+  var rtTypes = JR.resolveTypes([{ id: '1', name: 'Epic', hierarchyLevel: 1 }, { id: '10', name: 'Story' }, { id: '11', name: 'Task' },
+    { id: '12', name: 'Sub-task', subtask: true }], rtState);
+  eq(rtTypes.byKey.feature.id, '10', 'resolveTypes keeps the resolved type id');
+  function rtInfo(r10, r11) {
+    return { remote: { 'HW-10': r10, 'HW-11': r11 || { summary: 'Ex', done: false, type: 'Sub-task', typeId: '12', subtask: true } },
+      types: rtTypes, startField: null, accounts: {}, board: null, notes: [] };
+  }
+  var asTask = { summary: 'Beta', done: false, type: 'Task', typeId: '11', subtask: false };
+  var rp = JR.plan(rtState, rtCfg, rtInfo(asTask));
+  eq(rp.retypes.map(function (r) { return { key: r.key, from: r.from, to: r.to }; }), [{ key: 'HW-10', from: 'Task', to: 'Story' }], 'retype planned when the mapped type differs');
+  eq(rp.retypes[0] && [rp.retypes[0].kind, rp.retypes[0].toId, rp.retypes[0].toSubtask, rp.retypes[0].fromSubtask, rp.retypes[0].parentKey], ['feature', '10', false, false, null], 'retype carries ids and sub-task flags');
+  eq(rp.counts.retype, 1, 'counts.retype');
+  eq(JR.plan(rtState, rtCfg, rtInfo({ summary: 'Beta', done: false, type: 'story', typeId: '10', subtask: false })).retypes, [], 'same type, different case → no retype');
+  eq(JR.plan(rtState, rtCfg, rtInfo({ summary: 'Beta', done: false }, { summary: 'Ex', done: false })).retypes, [], 'remote without type info (older fetch) → no retype');
+  var outCfg = JR.cfgOf(rtState, {}); outCfg.workstreams = ['Web'];
+  eq(JR.plan(rtState, outCfg, rtInfo(asTask)).retypes, [], 'out of filter → no retype');
+
+  JR.MOVE_POLL_MS = 0;
+  function rtClient(opts) {
+    var calls = [], polls = 0;
+    return { calls: calls,
+      get: function (p) {
+        calls.push(['GET', p]);
+        if (p.indexOf('/rest/api/3/bulk/queue/') === 0) { polls += 1; return Promise.resolve(polls < 2 ? { status: 'RUNNING' } : (opts.queue || { status: 'COMPLETE' })); }
+        return Promise.resolve({});
+      },
+      post: function (p, b) {
+        calls.push(['POST', p, b]);
+        if (p === '/rest/api/3/bulk/issues/move') return Promise.resolve({ taskId: 'T1' });
+        return Promise.resolve({});
+      },
+      put: function (p, b) {
+        calls.push(['PUT', p, b]);
+        if (opts.rejectTypePut && b.fields.issuetype) { var e = new Error('cannot change type'); e.status = 400; return Promise.reject(e); }
+        return Promise.resolve(null);
+      } };
+  }
+  var fetched = [];
+  var fclient = { get: function (p) {
+    fetched.push(p);
+    return Promise.resolve({ fields: { summary: 'Beta', status: { name: 'To Do', statusCategory: { key: 'new' } }, issuetype: { id: '11', name: 'Task', subtask: false } } });
+  } };
+  var c1 = rtClient({});
+  return JR.fetchRemote(fclient, ['HW-10']).then(function (remote) {
+    ok(/fields=summary,status,issuetype$/.test(fetched[0]), 'fetchRemote asks for the issue type');
+    eq([remote['HW-10'].type, remote['HW-10'].typeId, remote['HW-10'].subtask], ['Task', '11', false], 'fetchRemote stores type, typeId, subtask');
+    return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c1, null);
+  }).then(function (res) {
+    var puts = c1.calls.filter(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-10'; });
+    eq(puts[0] && puts[0][2], { fields: { issuetype: { id: '10' } } }, 'apply standard↔standard: the type PUT goes first');
+    ok(puts.length === 2 && !puts[1][2].fields.issuetype, '…then the field update');
+    eq(res.retyped, 1, 'result.retyped');
+    ok(!c1.calls.some(function (c) { return c[1] === '/rest/api/3/bulk/issues/move'; }), 'no bulk move when the edit works');
+    var c2 = rtClient({ rejectTypePut: true });
+    return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c2, null).then(function (res2) {
+      var mv = c2.calls.filter(function (c) { return c[1] === '/rest/api/3/bulk/issues/move'; });
+      eq(mv.length, 1, 'apply falls back to bulk move');
+      eq(mv[0] && mv[0][2], { sendBulkNotification: false, targetToSourcesMapping: { 'HW,10': { inferClassificationDefaults: true, inferFieldDefaults: true,
+        inferStatusDefaults: true, inferSubtaskTypeDefault: true, issueIdsOrKeys: ['HW-10'] } } }, 'bulk move body');
+      eq(c2.calls.filter(function (c) { return c[1] === '/rest/api/3/bulk/queue/T1'; }).length, 2, 'queue polled until COMPLETE');
+      eq(res2.retyped, 1, 'bulk move counts as retyped');
+      eq(res2.errors, [], 'no errors on a completed move');
+      var c3 = rtClient({});
+      var flatStory = { summary: 'Ex', done: false, type: 'Story', typeId: '10', subtask: false };
+      return JR.apply(JR.plan(rtState, rtCfg, rtInfo({ summary: 'Beta', done: false, type: 'Story', typeId: '10', subtask: false }, flatStory)), c3, null).then(function (res3) {
+        ok(!c3.calls.some(function (c) { return c[0] === 'PUT' && c[2].fields.issuetype; }), 'sub-task boundary: no type PUT');
+        var mv3 = c3.calls.filter(function (c) { return c[1] === '/rest/api/3/bulk/issues/move'; });
+        eq(mv3.length === 1 && Object.keys(mv3[0][2].targetToSourcesMapping), ['HW,12,HW-10'], 'sub-task boundary goes straight to bulk move, with the parent key');
+        eq(mv3.length === 1 && mv3[0][2].targetToSourcesMapping['HW,12,HW-10'].issueIdsOrKeys, ['HW-11'], '…moving the story');
+        eq(res3.retyped, 1, 'sub-task move counted');
+        var c4 = rtClient({ rejectTypePut: true, queue: { status: 'COMPLETE', failedAccessibleIssues: { '10010': ['Not allowed'] }, invalidOrInaccessibleIssueCount: 0 } });
+        return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c4, null).then(function (res4) {
+          eq(res4.retyped, 0, 'failed bulk move is not counted');
+          ok(res4.errors.some(function (e) { return e.indexOf('HW-10 Beta: could not change type Task → Story: ') === 0 && /Not allowed/.test(e); }), 'failed bulk move is an error line');
+          ok(c4.calls.some(function (c) { return c[0] === 'PUT' && c[1] === '/rest/api/3/issue/HW-10' && !c[2].fields.issuetype; }) && res4.updated === 2, 'sync continues with the updates');
+          var c5 = rtClient({ rejectTypePut: true, queue: { status: 'FAILED' } });
+          return JR.apply(JR.plan(rtState, rtCfg, rtInfo(asTask)), c5, null).then(function (res5) {
+            ok(res5.errors.some(function (e) { return /could not change type Task → Story: .*FAILED/.test(e); }), 'a FAILED task is an error line');
+            JR.MOVE_POLL_MS = 1000;
+          });
+        });
+      });
+    });
+  });
+}).then(function () {
+  console.log('— rich text to ADF');
+  function T(text, marks) { var n = { type: 'text', text: text }; if (marks) n.marks = marks; return n; }
+  function P() { return { type: 'paragraph', content: Array.prototype.slice.call(arguments) }; }
+  var B = [{ type: 'strong' }];
+  var fixtures = [];
+  function conv(html) { var r = JR.htmlToAdf(html); fixtures.push(r); return r; }
+  eq(conv('<p>The team gets <b>a repo</b>.</p>'), [P(T('The team gets '), T('a repo', B), T('.'))], 'bold inside a paragraph becomes a strong mark');
+  eq(conv('<div><b>Includes</b></div><ul><li>ECT repos (ADR-029)<div><br></div></li><li><b>User groups:</b> ECT engineers</li></ul>'), [
+    P(T('Includes', B)),
+    { type: 'bulletList', content: [
+      { type: 'listItem', content: [P(T('ECT repos (ADR-029)'))] },
+      { type: 'listItem', content: [P(T('User groups:', B), T(' ECT engineers'))] }] }
+  ], 'heading line + bullet list with bold lead-ins; the empty div is dropped');
+  eq(conv('<ul><li>a<ul><li>b</li></ul></li></ul>'), [{ type: 'bulletList', content: [{ type: 'listItem', content: [
+    P(T('a')), { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('b'))] }] }] }] }], 'nested lists stay nested');
+  eq(conv('<ul><li>a</li><ul><li>b</li></ul></ul>'), [{ type: 'bulletList', content: [{ type: 'listItem', content: [
+    P(T('a')), { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('b'))] }] }] }] }], 'a list directly inside a list nests under the previous item');
+  eq(conv('<ul><ul><li>b</li></ul></ul>'), [{ type: 'bulletList', content: [{ type: 'listItem', content: [
+    { type: 'paragraph', content: [] }, { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('b'))] }] }] }] }],
+    'a list directly inside a list with no item gets an item with an empty lead paragraph');
+  eq(conv('<p><b>x</p><p>y</p>'), [P(T('x', B)), P(T('y'))], 'an unclosed mark ends at the block boundary');
+  eq(conv('<ol><li>one</li></ol>'), [{ type: 'orderedList', content: [{ type: 'listItem', content: [P(T('one'))] }] }], 'ol becomes orderedList');
+  eq(conv('<i>a</i> <em>b</em><u>c</u><s>d</s>'), [P(T('a', [{ type: 'em' }]), T(' '), T('b', [{ type: 'em' }]), T('c', [{ type: 'underline' }]), T('d', [{ type: 'strike' }]))],
+    'i/em, u and s become em, underline and strike');
+  eq(conv('<i>a</i><em>b</em>'), [P(T('ab', [{ type: 'em' }]))], 'neighbouring runs with the same marks merge');
+  eq(conv('<b><i>x</i></b>'), [P(T('x', [{ type: 'strong' }, { type: 'em' }]))], 'nested marks combine on one text node');
+  eq(conv('<p>line1<br>line2<br></p>'), [P(T('line1'), { type: 'hardBreak' }, T('line2'))], 'br is a hard break; a trailing br is dropped');
+  eq(conv('see https://x.io/a.'), [P(T('see '), T('https://x.io/a', [{ type: 'link', attrs: { href: 'https://x.io/a' } }]), T('.'))], 'URLs become link marks');
+  eq(conv('a &amp; b&nbsp;c'), [P(T('a & b c'))], 'entities are decoded');
+  eq(conv('<span>t</span>'), [P(T('t'))], 'unknown tags are unwrapped');
+  eq(conv('First\nsecond\n\nThird'), JR.adf('First\nsecond\n\nThird').content, 'plain text converts like JR.adf');
+  eq(conv(''), [], 'empty string converts to nothing');
+  eq(conv(null), [], 'null converts to nothing');
+  eq(conv('<div><br></div>'), [], 'an empty block converts to nothing');
+  eq(JR.adfDoc([P(T('x'))]), { type: 'doc', version: 1, content: [P(T('x'))] }, 'adfDoc wraps blocks in a doc');
+
+  var rs = RM.clone(state);
+  var ra = RM.itemById(rs, 'a');
+  ra.description = '<p>Desc <b>bold</b></p>';
+  ra.notes = '<ul><li>note one</li></ul>';
+  var rf = JR.featureFields(rs, ra, cfg, null, info).description;
+  fixtures.push(rf.content);
+  eq(rf.content, [P(T('Desc '), T('bold', B)), { type: 'heading', attrs: { level: 3 }, content: [T('Notes')] },
+    { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('note one'))] }] }], 'feature description: description blocks, then a Notes heading and the notes');
+  ok(JSON.stringify(rf).indexOf('Notes:') === -1, 'no "Notes:" text line anywhere');
+  var rst = ra.stories[0];
+  rst.description = 'Story desc';
+  rst.ac = '<p>Given <i>x</i></p>';
+  var sfd = JR.storyFields(rs, ra, rst, cfg, null, info).description;
+  fixtures.push(sfd.content);
+  eq(sfd.content, [P(T('Story desc')), { type: 'heading', attrs: { level: 3 }, content: [T('Acceptance criteria')] },
+    P(T('Given '), T('x', [{ type: 'em' }]))], 'story description: the ac section gets an Acceptance criteria heading');
+  var cfgNo = JR.cfgOf(rs, {}); cfgNo.pushStories = false;
+  ra.stories[1].done = true;
+  var ck = JR.featureFields(rs, ra, cfgNo, null, info).description.content;
+  fixtures.push(ck);
+  eq(ck.slice(1, 3), [{ type: 'heading', attrs: { level: 3 }, content: [T('Stories')] },
+    { type: 'bulletList', content: [{ type: 'listItem', content: [P(T('☐ Story one'))] }, { type: 'listItem', content: [P(T('☑ Story two'))] }] }],
+    'the story checklist is a Stories heading over a ☐/☑ bullet list');
+
+  var fp0 = RM.clone(state); RM.itemById(fp0, 'a').description = '<p>make it work</p>';
+  var fp1 = RM.clone(state); RM.itemById(fp1, 'a').description = '<p>make it <b>work</b></p>';
+  ok(JR.fingerprint(fp0) !== JR.fingerprint(fp1), 'a formatting-only change alters the fingerprint');
+  ok(JR.fingerprint(fp0, ['Data']) !== JR.fingerprint(fp1, ['Data']), '…and the workstream-scoped fingerprint');
+  var empties = 0;
+  (function walk(n) {
+    if (Array.isArray(n)) { n.forEach(walk); return; }
+    if (!n || typeof n !== 'object') return;
+    if (n.type === 'text' && !n.text) empties++;
+    if (n.content) walk(n.content);
+  })(fixtures);
+  eq(empties, 0, 'no ADF text node is empty');
 }).then(function () {
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

@@ -301,6 +301,14 @@ ok(!doc.body.classList.contains('start') && doc.querySelector('#startPage').hidd
   click(doc.querySelector('#aiSettingsCard [data-aiprov="claude"]'));
   ok(AI.loadSettings().provider === 'claude' && !doc.querySelector('#aiSettingsCard #aiClaude').hidden,
     'picking the Claude provider persists and reveals its fields');
+  click(doc.querySelector('#aiSettingsCard [data-aiprov="copilot"]'));
+  ok(AI.loadSettings().provider === 'copilot' && !doc.querySelector('#aiSettingsCard #aiCopilot').hidden && doc.querySelector('#aiSettingsCard #aiClaude').hidden,
+    'GitHub Copilot is the third provider; its fields replace the Claude ones');
+  ok(doc.querySelector('#aiSettingsCard #aiCopilotModel') && doc.querySelector('#aiSettingsCard #aiCopilotBin') && doc.querySelector('#aiSettingsCard #aiCopilotCheck'),
+    'Copilot settings: model, CLI path, Check');
+  click(doc.querySelector('#btnAI'));
+  ok([...doc.querySelectorAll('#aiDrawer #aiModelSel option')].some((o) => o.value === 'auto'), 'the drawer lists the Copilot models (auto first)');
+  click(doc.querySelector('#aiDrawer #aiClose'));
   click(doc.querySelector('#aiSettingsCard [data-aiprov="litellm"]'));
   ok(!doc.querySelector('#aiSettingsCard [data-aieffort]'), 'the settings tab carries no effort control (it lives in the drawer)');
   {
@@ -3343,6 +3351,18 @@ ok(typeof window.RM_EXPORT.toBlob === 'function', 'PNG export exposes a blob ren
   ok(docJson.indexOf('x.atlassian.net') !== -1, 'the site and project are shared through the document');
   ok(window.HeadwayJira.credsFor(state()).site === 'https://x.atlassian.net', 'the login pairs with the document site');
   window.localStorage.removeItem('headway-jira-v1');
+  // the per-person workstream filter keys on the open document; the browser build has one
+  ok(window.HeadwayApp.ai.docKey() === 'local', 'the browser build keys the Jira filter as local');
+  // the Sync dialog without a login still opens (and reads the filter) without throwing
+  window.HeadwayJira.saveWsFilter('local', ['Gone']);
+  let threw = null;
+  try { window.HeadwayJira.syncModal(); window.HeadwayJira.statusMenu(doc.querySelector('#btnJira') || doc.body); } catch (e) { threw = e; }
+  ok(!threw, 'Sync dialog and status menu open without a login' + (threw ? ': ' + threw.message : ''));
+  ok(/Add your Jira login/.test(doc.querySelector('#modalHost').textContent), 'the dialog asks for the login');
+  window.HeadwayJira.saveWsFilter('local', null);
+  window.HeadwayApp.closeModal();
+  doc.querySelector('#popover').hidden = true;
+  doc.querySelector('#popover').innerHTML = '';
 }
 
 // ---------------------------------------------------------------- workstream via context menu
